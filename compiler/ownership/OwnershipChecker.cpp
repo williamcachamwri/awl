@@ -225,6 +225,16 @@ class FuncOwnershipChecker {
         }
         break;
       }
+      case ExprKind::Ternary:
+        check_expr(e.lhs, state, false);
+        {
+          StateMap t_st = state;
+          StateMap f_st = state;
+          check_expr(e.rhs, t_st, false);
+          check_expr(e.else_expr, f_st, false);
+          state = join_states(t_st, f_st);
+        }
+        break;
       default:
         break;
     }
@@ -304,6 +314,40 @@ class FuncOwnershipChecker {
           }
           state = join_states(then_state, else_state);
         }
+        break;
+      }
+      case StmtKind::Guard: {
+        if (s.var_name != kInvalidSymbolId) {
+          check_expr(s.init_expr, state, false);
+          StateMap else_st = state;
+          check_stmt(s.else_body, else_st);
+          TypeId inner_ty = sema_.stmt_var_types[sid];
+          state[s.var_name] =
+              LocalInfo{inner_ty, types_.is_noncopyable(inner_ty),
+                        BindingState::Init, SourceSpan{}};
+        } else {
+          check_expr(s.cond, state, false);
+          StateMap else_st = state;
+          check_stmt(s.else_body, else_st);
+        }
+        break;
+      }
+      case StmtKind::RepeatWhile: {
+        StateMap body_state = state;
+        check_stmt(s.then_body, body_state);
+        check_expr(s.cond, body_state, false);
+        StateMap second_pass = join_states(state, body_state);
+        for (const auto &[sym, after] : body_state) {
+          auto before_it = state.find(sym);
+          if (before_it != state.end() &&
+              before_it->second.state == BindingState::Init &&
+              after.state == BindingState::Moved) {
+            diags_.error("O0002", after.moved_at,
+                         "binding '" + std::string(interner_.str(sym)) +
+                             "' moved inside loop without re-initialization");
+          }
+        }
+        state = second_pass;
         break;
       }
       case StmtKind::While: {

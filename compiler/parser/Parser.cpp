@@ -639,6 +639,43 @@ StmtId Parser::parse_if_stmt() {
   return mod_.add_stmt(std::move(s));
 }
 
+StmtId Parser::parse_guard_stmt() {
+  SourceSpan start = advance().span(file_id_);  // guard
+  Stmt s;
+  s.kind = StmtKind::Guard;
+  s.span = start;
+  if (check(TokenKind::KwLet) || check(TokenKind::KwVar)) {
+    s.is_mutable = match(TokenKind::KwVar);
+    if (!s.is_mutable) advance();  // let
+    if (!check(TokenKind::Identifier)) {
+      diags_.error("P0014", peek().span(file_id_),
+                   "expected binding name in 'guard let'");
+      return kInvalidStmt;
+    }
+    s.var_name = advance().symbol;
+    expect(TokenKind::Equal, "'='");
+    s.init_expr = parse_expr();
+  } else {
+    s.cond = parse_expr();
+  }
+  expect(TokenKind::KwElse, "'else'");
+  s.else_body = parse_block();
+  s.span.end = peek().offset;
+  return mod_.add_stmt(std::move(s));
+}
+
+StmtId Parser::parse_repeat_stmt() {
+  SourceSpan start = advance().span(file_id_);  // repeat
+  Stmt s;
+  s.kind = StmtKind::RepeatWhile;
+  s.span = start;
+  s.then_body = parse_block();
+  expect(TokenKind::KwWhile, "'while'");
+  s.cond = parse_expr();
+  s.span.end = peek().offset;
+  return mod_.add_stmt(std::move(s));
+}
+
 StmtId Parser::parse_while_stmt() {
   SourceSpan start = advance().span(file_id_);  // while
   Stmt s;
@@ -824,7 +861,9 @@ StmtId Parser::parse_stmt() {
   if (check(TokenKind::KwLet) || check(TokenKind::KwVar)) return parse_var_stmt(false);
   if (match(TokenKind::KwWeak)) return parse_var_stmt(true);
   if (check(TokenKind::KwIf)) return parse_if_stmt();
+  if (check(TokenKind::KwGuard)) return parse_guard_stmt();
   if (check(TokenKind::KwWhile)) return parse_while_stmt();
+  if (check(TokenKind::KwRepeat)) return parse_repeat_stmt();
   if (check(TokenKind::KwFor)) return parse_for_stmt();
   if (check(TokenKind::KwSwitch)) return parse_switch_stmt();
   if (check(TokenKind::KwDo)) return parse_do_catch_stmt();
@@ -1195,6 +1234,24 @@ ExprId Parser::parse_expr(int min_bp) {
       cast.lhs = lhs;
       cast.target_type = target;
       lhs = mod_.add_expr(std::move(cast));
+      continue;
+    }
+
+    if (check(TokenKind::Question) && peek(1).kind != TokenKind::Dot && min_bp <= 1) {
+      advance();  // '?'
+      ExprId then_e = parse_expr(0);
+      if (then_e == kInvalidExpr) return kInvalidExpr;
+      expect(TokenKind::Colon, "':'");
+      ExprId else_e = parse_expr(1);
+      if (else_e == kInvalidExpr) return kInvalidExpr;
+      Expr tern;
+      tern.kind = ExprKind::Ternary;
+      tern.span = SourceSpan{file_id_, mod_.exprs[lhs].span.begin,
+                             mod_.exprs[else_e].span.end};
+      tern.lhs = lhs;
+      tern.rhs = then_e;
+      tern.else_expr = else_e;
+      lhs = mod_.add_expr(std::move(tern));
       continue;
     }
 

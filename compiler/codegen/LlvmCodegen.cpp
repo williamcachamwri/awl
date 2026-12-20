@@ -784,9 +784,15 @@ class LlvmEmitter {
             res = builder_.CreateInsertValue(agg, len, 1);
             break;
           }
-          case IrOp::ConstNull:
-            res = llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(ctx_));
+          case IrOp::ConstNull: {
+            llvm::Type *lty = lower_type(inst.type);
+            if (lty->isPointerTy()) {
+              res = llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(lty));
+            } else {
+              res = llvm::ConstantAggregateZero::get(lty);
+            }
             break;
+          }
           case IrOp::Param:
             res = lf->getArg(inst.aux_index);
             break;
@@ -818,13 +824,35 @@ class LlvmEmitter {
                                            inst.aux_index + 1);
             break;
           }
-          case IrOp::IsNotNull:
-            res = builder_.CreateIsNotNull(vals[inst.operands[0]]);
+          case IrOp::IsNotNull: {
+            llvm::Value *ov = vals[inst.operands[0]];
+            if (ov->getType()->isStructTy()) {
+              res = builder_.CreateExtractValue(ov, 0);
+            } else {
+              res = builder_.CreateIsNotNull(ov);
+            }
             break;
-          case IrOp::WrapNiche:
-          case IrOp::UnwrapNiche:
-            res = vals[inst.operands[0]];
+          }
+          case IrOp::WrapNiche: {
+            llvm::Type *lty = lower_type(inst.type);
+            if (lty->isStructTy()) {
+              llvm::Value *agg = llvm::UndefValue::get(lty);
+              agg = builder_.CreateInsertValue(agg, llvm::ConstantInt::getTrue(ctx_), 0);
+              res = builder_.CreateInsertValue(agg, vals[inst.operands[0]], 1);
+            } else {
+              res = vals[inst.operands[0]];
+            }
             break;
+          }
+          case IrOp::UnwrapNiche: {
+            llvm::Value *ov = vals[inst.operands[0]];
+            if (ov->getType()->isStructTy()) {
+              res = builder_.CreateExtractValue(ov, 1);
+            } else {
+              res = ov;
+            }
+            break;
+          }
           case IrOp::AddChecked:
           case IrOp::SubChecked:
           case IrOp::MulChecked:
@@ -894,7 +922,28 @@ class LlvmEmitter {
             TypeId op_ty = fn.value_types[inst.operands[0]];
             llvm::Value *a = vals[inst.operands[0]];
             llvm::Value *b = vals[inst.operands[1]];
-            if (types_.is_float(op_ty)) {
+            if (types_.info(op_ty).kind == TypeKind::Optional &&
+                !types_.is_niche_optional(op_ty)) {
+              llvm::Value *t1 = builder_.CreateExtractValue(a, 0);
+              llvm::Value *t2 = builder_.CreateExtractValue(b, 0);
+              llvm::Value *same_tag = builder_.CreateICmpEQ(t1, t2);
+              llvm::Value *both_nil =
+                  builder_.CreateAnd(builder_.CreateNot(t1), builder_.CreateNot(t2));
+              llvm::Value *p1 = builder_.CreateExtractValue(a, 1);
+              llvm::Value *p2 = builder_.CreateExtractValue(b, 1);
+              TypeId inner_ty = types_.info(op_ty).inner;
+              llvm::Value *same_val = nullptr;
+              if (types_.is_float(inner_ty)) {
+                same_val = builder_.CreateFCmpOEQ(p1, p2);
+              } else if (p1->getType()->isIntOrPtrTy()) {
+                same_val = builder_.CreateICmpEQ(p1, p2);
+              } else {
+                same_val = llvm::ConstantInt::getTrue(ctx_);
+              }
+              llvm::Value *eq =
+                  builder_.CreateOr(both_nil, builder_.CreateAnd(same_tag, same_val));
+              res = (inst.op == IrOp::CmpEq) ? eq : builder_.CreateNot(eq);
+            } else if (types_.is_float(op_ty)) {
               switch (inst.op) {
                 case IrOp::CmpEq: res = builder_.CreateFCmpOEQ(a, b); break;
                 case IrOp::CmpNe: res = builder_.CreateFCmpUNE(a, b); break;

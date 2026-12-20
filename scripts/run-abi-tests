@@ -205,3 +205,10 @@ echo "PASS live Apple SDK libclang inspection (--inspect-sdk Metal) and F0001 re
 "$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/weak_access_e2e.awl" -o "$TMP/weak_O2"
 "$TMP/weak_O2"
 echo "PASS zeroing weak reference cycle-breaking and private access control (-O0 and -O2)"
+
+# 17. Tagged optionals, ?., ??, ternary ?:, guard/guard let, repeat-while, default params (-O0 and -O2)
+"$AWLC" -O0 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/ergonomics_e2e.awl" -o "$TMP/erg_O0"
+"$TMP/erg_O0"
+"$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/ergonomics_e2e.awl" -o "$TMP/erg_O2"
+"$TMP/erg_O2"
+echo "PASS optionals, ?., ??, ternary, guard, repeat-while, default params (-O0 and -O2)"

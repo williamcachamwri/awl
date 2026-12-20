@@ -50,6 +50,7 @@ struct FuncSig {
   std::vector<SymbolId> param_names;
   std::vector<OwnershipMod> param_ownership;
   std::vector<TypeId> param_types;
+  std::vector<ExprId> param_defaults;
   TypeId return_type = kInvalidTypeId;
   bool can_throw = false;
   TypeId error_type = kInvalidTypeId;
@@ -113,6 +114,7 @@ class Sema {
   void check_contract_expr(ExprId expr, const FuncSig &sig, bool allow_result);
 
   void check_stmt(StmtId sid, bool &guarantees_return);
+  bool stmt_unconditionally_exits(StmtId sid) const;
   TypeId check_expr(ExprId eid, TypeId expected);
   TypeId synth_expr(ExprId eid);
   TypeId check_call(const Expr &e, ExprId eid);

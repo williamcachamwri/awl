@@ -113,6 +113,7 @@ enum class ExprKind : uint8_t {
   Index,
   ArrayLit,
   Cast,
+  Ternary,
 };
 
 struct CallArg {
@@ -136,6 +137,7 @@ struct Expr {
   BinaryOp binary_op = BinaryOp::Add;
   ExprId lhs = kInvalidExpr;
   ExprId rhs = kInvalidExpr;
+  ExprId else_expr = kInvalidExpr;
   TypeRefId target_type = kInvalidTypeRef;
   std::vector<CallArg> call_args;
   std::vector<ExprId> elements;
@@ -145,7 +147,9 @@ enum class StmtKind : uint8_t {
   Block = 0,
   VarDecl,
   If,
+  Guard,
   While,
+  RepeatWhile,
   ForIn,
   Switch,
   DoCatch,

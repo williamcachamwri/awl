@@ -1253,6 +1253,8 @@ class FuncVerifier {
       case StmtKind::Expr:
         eval_expr(s.value, st, true);
         break;
+      case StmtKind::Guard:
+      case StmtKind::RepeatWhile:
       case StmtKind::ForIn:
         unsupported("'for ... in' loop", s.span);
         st.unreachable = true;

@@ -1,0 +1,96 @@
+extern func awl_debug_live_objects() -> UInt64
+
+struct Profile {
+  var score: Int64
+}
+
+class User {
+  var id: Int64
+  var profile: Profile?
+  var next: User?
+
+  init(id: Int64, score: Int64) {
+    self.id = id
+    if score >= 0 {
+      self.profile = Profile(score: score)
+    } else {
+      self.profile = nil
+    }
+    self.next = nil
+  }
+}
+
+func scale(x: Int64, factor: Int64 = 3, bias: Int64 = 2) -> Int64 {
+  return x * factor + bias
+}
+
+func double_if_present(opt: Int64?) -> Int64 {
+  guard let v = opt else {
+    return -1
+  }
+  guard v > 0 else {
+    return 0
+  }
+  return v * 2
+}
+
+func sum_repeat(limit: Int64) -> Int64 {
+  var i: Int64 = 0
+  var total: Int64 = 0
+  repeat {
+    i += 1
+    total += i
+  } while i < limit
+  return total
+}
+
+func run_ergonomics() -> Int32 {
+  // 1. Default parameter values
+  if scale(x: 10) != 32 { return 1 }
+  if scale(x: 10, factor: 5) != 52 { return 2 }
+  if scale(x: 10, factor: 5, bias: 7) != 57 { return 3 }
+
+  // 2. Tagged Optionals (Int64?), == nil / != nil, ?? nil-coalescing, guard let
+  var maybe: Int64? = nil
+  if maybe != nil { return 4 }
+  if (maybe ?? 99) != 99 { return 5 }
+  if double_if_present(opt: maybe) != -1 { return 6 }
+
+  maybe = 21
+  if maybe == nil { return 7 }
+  if (maybe ?? 99) != 21 { return 8 }
+  if double_if_present(opt: maybe) != 42 { return 9 }
+  if double_if_present(opt: -5) != 0 { return 10 }
+
+  // 3. Ternary operator
+  let a: Int64 = (maybe != nil) ? 100 : 200
+  let b: Int64 = (a > 150) ? 1 : ((a == 100) ? 77 : 2)
+  if b != 77 { return 11 }
+
+  // 4. Repeat-while loop (runs at least once)
+  if sum_repeat(limit: 5) != 15 { return 12 }
+  if sum_repeat(limit: 0) != 1 { return 13 }
+
+  // 5. Optional chaining `?.` across Class? -> Profile? -> Int64? + `??`
+  let u1: User? = User(id: 1, score: 88)
+  let u2: User? = User(id: 2, score: -1)
+  let none_u: User? = nil
+  if (u1?.id ?? -1) != 1 { return 14 }
+  if (none_u?.id ?? -1) != -1 { return 15 }
+  if (u1?.profile?.score ?? -1) != 88 { return 16 }
+  if (u2?.profile?.score ?? -1) != -1 { return 17 }
+  if (none_u?.profile?.score ?? -1) != -1 { return 18 }
+
+  return 0
+}
+
+func main() -> Int32 {
+  let rc = run_ergonomics()
+  if rc != 0 { return rc }
+  var live: UInt64 = 1
+  unsafe {
+    live = awl_debug_live_objects()
+  }
+  if live != 0 { return 19 }
+  return 0
+}

@@ -173,6 +173,15 @@ void print_expr(const ModuleAst &m, const StringInterner &in, ExprId id,
       print_type(m, in, e.target_type, os);
       os << ")";
       break;
+    case ExprKind::Ternary:
+      os << "(";
+      print_expr(m, in, e.lhs, os);
+      os << " ? ";
+      print_expr(m, in, e.rhs, os);
+      os << " : ";
+      print_expr(m, in, e.else_expr, os);
+      os << ")";
+      break;
   }
 }
 
@@ -212,6 +221,23 @@ void print_stmt(const ModuleAst &m, const StringInterner &in, StmtId id,
         os << "Else\n";
         print_stmt(m, in, s.else_body, depth + 1, os);
       }
+      break;
+    case StmtKind::Guard:
+      os << "Guard ";
+      if (s.var_name != kInvalidSymbolId) {
+        os << (s.is_mutable ? "var " : "let ") << in.str(s.var_name) << " = ";
+        print_expr(m, in, s.init_expr, os);
+      } else {
+        print_expr(m, in, s.cond, os);
+      }
+      os << " else\n";
+      print_stmt(m, in, s.else_body, depth + 1, os);
+      break;
+    case StmtKind::RepeatWhile:
+      os << "RepeatWhile ";
+      print_expr(m, in, s.cond, os);
+      os << "\n";
+      print_stmt(m, in, s.then_body, depth + 1, os);
       break;
     case StmtKind::While:
       os << "While ";

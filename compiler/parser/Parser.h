@@ -55,7 +55,9 @@ class Parser {
   StmtId parse_stmt();
   StmtId parse_var_stmt(bool is_weak = false);
   StmtId parse_if_stmt();
+  StmtId parse_guard_stmt();
   StmtId parse_while_stmt();
+  StmtId parse_repeat_stmt();
   StmtId parse_for_stmt();
   StmtId parse_switch_stmt();
   StmtId parse_do_catch_stmt();

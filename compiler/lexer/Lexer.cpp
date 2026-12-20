@@ -29,7 +29,9 @@ std::string_view token_kind_name(TokenKind kind) {
     case TokenKind::KwDefault: return "default";
     case TokenKind::KwIf: return "if";
     case TokenKind::KwElse: return "else";
+    case TokenKind::KwGuard: return "guard";
     case TokenKind::KwWhile: return "while";
+    case TokenKind::KwRepeat: return "repeat";
     case TokenKind::KwFor: return "for";
     case TokenKind::KwIn: return "in";
     case TokenKind::KwSwitch: return "switch";
@@ -165,7 +167,9 @@ static TokenKind lookup_keyword(std::string_view text) {
       {"default", TokenKind::KwDefault},
       {"if", TokenKind::KwIf},
       {"else", TokenKind::KwElse},
+      {"guard", TokenKind::KwGuard},
       {"while", TokenKind::KwWhile},
+      {"repeat", TokenKind::KwRepeat},
       {"for", TokenKind::KwFor},
       {"in", TokenKind::KwIn},
       {"switch", TokenKind::KwSwitch},

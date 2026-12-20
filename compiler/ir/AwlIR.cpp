@@ -348,7 +348,8 @@ class IrLowerer {
     if (v == kInvalidValue || from_ty == to_ty || to_ty == kInvalidTypeId) {
       return v;
     }
-    if (types_.is_niche_optional(to_ty) && types_.info(to_ty).inner == from_ty) {
+    if (types_.info(to_ty).kind == TypeKind::Optional &&
+        types_.info(to_ty).inner == from_ty) {
       ValueId r = fn_->new_value(to_ty);
       IrInst w;
       w.op = IrOp::WrapNiche;
@@ -766,6 +767,16 @@ class IrLowerer {
       return coerce_niche(v, ety, target_ty, e.span);
     }
 
+    // Expressions whose lower_expr already yields a +1 temp registered in stmt_temps_
+    if (e.kind == ExprKind::Ternary || e.kind == ExprKind::OptionalMember ||
+        (e.kind == ExprKind::Binary && e.binary_op == BinaryOp::Coalesce)) {
+      ValueId v = lower_expr(eid);
+      if (!stmt_temps_.empty() && stmt_temps_.back().first == v) {
+        stmt_temps_.pop_back();
+      }
+      return coerce_niche(v, ety, target_ty, e.span);
+    }
+
     // Ident, Self, or Member: load borrowed pointer and retain +1.
     ValueId v = lower_expr(eid);
     emit_retain(v, ety, e.span);
@@ -953,8 +964,9 @@ class IrLowerer {
           break;
         }
         if (s.init_expr != kInvalidExpr) {
+          TypeId init_ty = (*cur_expr_types_)[s.init_expr];
           ValueId init_v = owned_arc ? lower_owned_expr(s.init_expr, ty)
-                                     : lower_expr(s.init_expr);
+                                     : coerce_niche(lower_expr(s.init_expr), init_ty, ty, s.span);
           flush_stmt_temps(s.span);
           if (init_v != kInvalidValue) {
             IrInst st;
@@ -1110,6 +1122,141 @@ class IrLowerer {
           }
         }
         cur_bb_ = merge_bb;
+        break;
+      }
+      case StmtKind::Guard: {
+        if (s.var_name != kInvalidSymbolId) {
+          TypeId opt_ty = (*cur_expr_types_)[s.init_expr];
+          TypeId inner_ty = (*cur_stmt_var_types_)[sid];
+          bool owned = is_arc(inner_ty);
+          ValueId opt_v = owned ? lower_owned_expr(s.init_expr, opt_ty)
+                                : lower_expr(s.init_expr);
+          flush_stmt_temps(s.span);
+
+          ValueId ok = fn_->new_value(types_.bool_ty());
+          IrInst chk;
+          chk.op = IrOp::IsNotNull;
+          chk.result = ok;
+          chk.type = types_.bool_ty();
+          chk.operands = {opt_v};
+          chk.span = s.span;
+          emit(std::move(chk));
+
+          BlockId ok_bb = fn_->new_block("guard_ok");
+          BlockId else_bb = fn_->new_block("guard_else");
+
+          IrInst cbr;
+          cbr.op = IrOp::CondBr;
+          cbr.type = types_.void_ty();
+          cbr.operands = {ok};
+          cbr.target_bb = ok_bb;
+          cbr.else_bb = else_bb;
+          cbr.span = s.span;
+          emit(std::move(cbr));
+
+          cur_bb_ = else_bb;
+          lower_stmt(s.else_body);
+          if (!cur_terminated()) {
+            IrInst u;
+            u.op = IrOp::Unreachable;
+            u.type = types_.void_ty();
+            u.span = s.span;
+            emit(std::move(u));
+          }
+
+          cur_bb_ = ok_bb;
+          ValueId slot = fn_->new_value(inner_ty);
+          IrInst alloc;
+          alloc.op = IrOp::Alloca;
+          alloc.result = slot;
+          alloc.type = inner_ty;
+          alloc.span = s.span;
+          emit(std::move(alloc));
+
+          ValueId unwrapped = fn_->new_value(inner_ty);
+          IrInst uw;
+          uw.op = IrOp::UnwrapNiche;
+          uw.result = unwrapped;
+          uw.type = inner_ty;
+          uw.operands = {opt_v};
+          uw.span = s.span;
+          emit(std::move(uw));
+
+          IrInst st;
+          st.op = IrOp::Store;
+          st.type = inner_ty;
+          st.operands = {slot, unwrapped};
+          st.span = s.span;
+          emit(std::move(st));
+
+          LocalSlot ls{slot, inner_ty, false, owned, false};
+          scopes_.back().locals[s.var_name] = ls;
+          if (owned) scopes_.back().owned_arc_slots.push_back(ls);
+        } else {
+          ValueId cv = lower_expr(s.cond);
+          flush_stmt_temps(s.span);
+          BlockId ok_bb = fn_->new_block("guard_ok");
+          BlockId else_bb = fn_->new_block("guard_else");
+          IrInst cbr;
+          cbr.op = IrOp::CondBr;
+          cbr.type = types_.void_ty();
+          cbr.operands = {cv};
+          cbr.target_bb = ok_bb;
+          cbr.else_bb = else_bb;
+          cbr.span = s.span;
+          emit(std::move(cbr));
+
+          cur_bb_ = else_bb;
+          lower_stmt(s.else_body);
+          if (!cur_terminated()) {
+            IrInst u;
+            u.op = IrOp::Unreachable;
+            u.type = types_.void_ty();
+            u.span = s.span;
+            emit(std::move(u));
+          }
+          cur_bb_ = ok_bb;
+        }
+        break;
+      }
+      case StmtKind::RepeatWhile: {
+        BlockId body_bb = fn_->new_block("repeat_body");
+        BlockId cond_bb = fn_->new_block("repeat_cond");
+        BlockId exit_bb = fn_->new_block("repeat_exit");
+
+        IrInst br0;
+        br0.op = IrOp::Br;
+        br0.type = types_.void_ty();
+        br0.target_bb = body_bb;
+        br0.span = s.span;
+        emit(std::move(br0));
+
+        cur_bb_ = body_bb;
+        loops_.push_back(LoopTargets{cond_bb, exit_bb, scopes_.size()});
+        lower_stmt(s.then_body);
+        loops_.pop_back();
+        if (!cur_terminated()) {
+          IrInst br1;
+          br1.op = IrOp::Br;
+          br1.type = types_.void_ty();
+          br1.target_bb = cond_bb;
+          br1.span = s.span;
+          emit(std::move(br1));
+        }
+
+        cur_bb_ = cond_bb;
+        ValueId cv = lower_expr(s.cond);
+        flush_stmt_temps(s.span);
+        IrInst cbr;
+        cbr.op = IrOp::CondBr;
+        cbr.type = types_.void_ty();
+        cbr.operands = {cv};
+        cbr.target_bb = body_bb;
+        cbr.else_bb = exit_bb;
+        cbr.span = s.span;
+        emit(std::move(cbr));
+
+        cur_bb_ = exit_bb;
         break;
       }
       case StmtKind::While: {
@@ -1784,7 +1931,8 @@ class IrLowerer {
               rv = lower_owned_expr(s.value, fn_->return_type);
             }
           } else {
-            rv = lower_expr(s.value);
+            TypeId re_ty = (*cur_expr_types_)[s.value];
+            rv = coerce_niche(lower_expr(s.value), re_ty, fn_->return_type, s.span);
           }
           flush_stmt_temps(s.span);
         }
@@ -1839,7 +1987,11 @@ class IrLowerer {
         }
 
         ValueId addr = lower_lvalue_addr(s.target);
+        TypeId rhs_ty = (*cur_expr_types_)[s.value];
         ValueId rhs = lower_expr(s.value);
+        if (s.assign_op == AssignOp::Assign) {
+          rhs = coerce_niche(rhs, rhs_ty, ty, s.span);
+        }
         flush_stmt_temps(s.span);
         if (addr == kInvalidValue || rhs == kInvalidValue) break;
         ValueId store_val = rhs;
@@ -2311,6 +2463,91 @@ class IrLowerer {
         return r;
       }
       case ExprKind::Binary: {
+        if (e.binary_op == BinaryOp::Coalesce) {
+          TypeId opt_ty = (*cur_expr_types_)[e.lhs];
+          bool arc_res = is_arc(ty);
+          ValueId slot = fn_->new_value(ty);
+          IrInst alloc;
+          alloc.op = IrOp::Alloca;
+          alloc.result = slot;
+          alloc.type = ty;
+          alloc.span = e.span;
+          emit(std::move(alloc));
+
+          ValueId opt_v = arc_res ? lower_owned_expr(e.lhs, opt_ty) : lower_expr(e.lhs);
+          ValueId ok = fn_->new_value(types_.bool_ty());
+          IrInst chk;
+          chk.op = IrOp::IsNotNull;
+          chk.result = ok;
+          chk.type = types_.bool_ty();
+          chk.operands = {opt_v};
+          chk.span = e.span;
+          emit(std::move(chk));
+
+          BlockId some_bb = fn_->new_block("coal_some");
+          BlockId nil_bb = fn_->new_block("coal_nil");
+          BlockId done_bb = fn_->new_block("coal_done");
+
+          IrInst cbr;
+          cbr.op = IrOp::CondBr;
+          cbr.type = types_.void_ty();
+          cbr.operands = {ok};
+          cbr.target_bb = some_bb;
+          cbr.else_bb = nil_bb;
+          cbr.span = e.span;
+          emit(std::move(cbr));
+
+          cur_bb_ = some_bb;
+          ValueId uw = fn_->new_value(ty);
+          IrInst uwi;
+          uwi.op = IrOp::UnwrapNiche;
+          uwi.result = uw;
+          uwi.type = ty;
+          uwi.operands = {opt_v};
+          uwi.span = e.span;
+          emit(std::move(uwi));
+          IrInst st1;
+          st1.op = IrOp::Store;
+          st1.type = ty;
+          st1.operands = {slot, uw};
+          st1.span = e.span;
+          emit(std::move(st1));
+          IrInst br1;
+          br1.op = IrOp::Br;
+          br1.type = types_.void_ty();
+          br1.target_bb = done_bb;
+          br1.span = e.span;
+          emit(std::move(br1));
+
+          cur_bb_ = nil_bb;
+          TypeId rhs_ty = (*cur_expr_types_)[e.rhs];
+          ValueId rv = arc_res ? lower_owned_expr(e.rhs, ty)
+                               : coerce_niche(lower_expr(e.rhs), rhs_ty, ty, e.span);
+          IrInst st2;
+          st2.op = IrOp::Store;
+          st2.type = ty;
+          st2.operands = {slot, rv};
+          st2.span = e.span;
+          emit(std::move(st2));
+          IrInst br2;
+          br2.op = IrOp::Br;
+          br2.type = types_.void_ty();
+          br2.target_bb = done_bb;
+          br2.span = e.span;
+          emit(std::move(br2));
+
+          cur_bb_ = done_bb;
+          ValueId res = fn_->new_value(ty);
+          IrInst ld;
+          ld.op = IrOp::Load;
+          ld.result = res;
+          ld.type = ty;
+          ld.operands = {slot};
+          ld.span = e.span;
+          emit(std::move(ld));
+          if (arc_res) stmt_temps_.push_back({res, ty});
+          return res;
+        }
         if (e.binary_op == BinaryOp::LogAnd || e.binary_op == BinaryOp::LogOr) {
           ValueId slot = fn_->new_value(types_.bool_ty());
           IrInst alloc;
@@ -2465,6 +2702,200 @@ class IrLowerer {
         ex.span = e.span;
         emit(std::move(ex));
         return r;
+      }
+      case ExprKind::Ternary: {
+        bool arc_res = is_arc(ty);
+        ValueId slot = fn_->new_value(ty);
+        IrInst alloc;
+        alloc.op = IrOp::Alloca;
+        alloc.result = slot;
+        alloc.type = ty;
+        alloc.span = e.span;
+        emit(std::move(alloc));
+
+        ValueId cv = lower_expr(e.lhs);
+        BlockId t_bb = fn_->new_block("tern_then");
+        BlockId f_bb = fn_->new_block("tern_else");
+        BlockId m_bb = fn_->new_block("tern_merge");
+        IrInst cbr;
+        cbr.op = IrOp::CondBr;
+        cbr.type = types_.void_ty();
+        cbr.operands = {cv};
+        cbr.target_bb = t_bb;
+        cbr.else_bb = f_bb;
+        cbr.span = e.span;
+        emit(std::move(cbr));
+
+        cur_bb_ = t_bb;
+        TypeId tty = (*cur_expr_types_)[e.rhs];
+        ValueId tv = arc_res ? lower_owned_expr(e.rhs, ty)
+                             : coerce_niche(lower_expr(e.rhs), tty, ty, e.span);
+        IrInst st1;
+        st1.op = IrOp::Store;
+        st1.type = ty;
+        st1.operands = {slot, tv};
+        st1.span = e.span;
+        emit(std::move(st1));
+        IrInst br1;
+        br1.op = IrOp::Br;
+        br1.type = types_.void_ty();
+        br1.target_bb = m_bb;
+        br1.span = e.span;
+        emit(std::move(br1));
+
+        cur_bb_ = f_bb;
+        TypeId fty = (*cur_expr_types_)[e.else_expr];
+        ValueId fv = arc_res ? lower_owned_expr(e.else_expr, ty)
+                             : coerce_niche(lower_expr(e.else_expr), fty, ty, e.span);
+        IrInst st2;
+        st2.op = IrOp::Store;
+        st2.type = ty;
+        st2.operands = {slot, fv};
+        st2.span = e.span;
+        emit(std::move(st2));
+        IrInst br2;
+        br2.op = IrOp::Br;
+        br2.type = types_.void_ty();
+        br2.target_bb = m_bb;
+        br2.span = e.span;
+        emit(std::move(br2));
+
+        cur_bb_ = m_bb;
+        ValueId res = fn_->new_value(ty);
+        IrInst ld;
+        ld.op = IrOp::Load;
+        ld.result = res;
+        ld.type = ty;
+        ld.operands = {slot};
+        ld.span = e.span;
+        emit(std::move(ld));
+        if (arc_res) stmt_temps_.push_back({res, ty});
+        return res;
+      }
+      case ExprKind::OptionalMember: {
+        auto fit = (*cur_member_field_idx_).find(eid);
+        if (fit == (*cur_member_field_idx_).end()) return emit_const_null(ty, e.span);
+        TypeId opt_base_ty = (*cur_expr_types_)[e.lhs];
+        TypeId base_ty = types_.info(opt_base_ty).inner;
+        const FieldLayout &fl = types_.info(base_ty).fields[fit->second];
+        bool arc_res = is_arc(ty);
+
+        ValueId slot = fn_->new_value(ty);
+        IrInst alloc;
+        alloc.op = IrOp::Alloca;
+        alloc.result = slot;
+        alloc.type = ty;
+        alloc.span = e.span;
+        emit(std::move(alloc));
+
+        ValueId opt_v = lower_expr(e.lhs);
+        ValueId ok = fn_->new_value(types_.bool_ty());
+        IrInst chk;
+        chk.op = IrOp::IsNotNull;
+        chk.result = ok;
+        chk.type = types_.bool_ty();
+        chk.operands = {opt_v};
+        chk.span = e.span;
+        emit(std::move(chk));
+
+        BlockId some_bb = fn_->new_block("optmem_some");
+        BlockId nil_bb = fn_->new_block("optmem_nil");
+        BlockId done_bb = fn_->new_block("optmem_done");
+        IrInst cbr;
+        cbr.op = IrOp::CondBr;
+        cbr.type = types_.void_ty();
+        cbr.operands = {ok};
+        cbr.target_bb = some_bb;
+        cbr.else_bb = nil_bb;
+        cbr.span = e.span;
+        emit(std::move(cbr));
+
+        cur_bb_ = some_bb;
+        ValueId base = fn_->new_value(base_ty);
+        IrInst uw;
+        uw.op = IrOp::UnwrapNiche;
+        uw.result = base;
+        uw.type = base_ty;
+        uw.operands = {opt_v};
+        uw.span = e.span;
+        emit(std::move(uw));
+
+        ValueId fv = kInvalidValue;
+        if (types_.info(base_ty).kind == TypeKind::Class) {
+          ValueId fp = fn_->new_value(fl.type);
+          IrInst gep;
+          gep.op = IrOp::ClassFieldPtr;
+          gep.result = fp;
+          gep.type = fl.type;
+          gep.aux_index = fit->second;
+          gep.operands = {base};
+          gep.span = e.span;
+          emit(std::move(gep));
+          if (fl.is_weak) {
+            fv = emit_weak_load(fp, fl.type, e.span);
+          } else {
+            fv = fn_->new_value(fl.type);
+            IrInst fld;
+            fld.op = IrOp::Load;
+            fld.result = fv;
+            fld.type = fl.type;
+            fld.operands = {fp};
+            fld.span = e.span;
+            emit(std::move(fld));
+            if (arc_res) emit_retain(fv, fl.type, e.span);
+          }
+        } else {
+          fv = fn_->new_value(fl.type);
+          IrInst ex;
+          ex.op = IrOp::StructExtract;
+          ex.result = fv;
+          ex.type = fl.type;
+          ex.aux_index = fit->second;
+          ex.operands = {base};
+          ex.span = e.span;
+          emit(std::move(ex));
+          if (arc_res) emit_retain(fv, fl.type, e.span);
+        }
+        ValueId wrapped = coerce_niche(fv, fl.type, ty, e.span);
+        IrInst st1;
+        st1.op = IrOp::Store;
+        st1.type = ty;
+        st1.operands = {slot, wrapped};
+        st1.span = e.span;
+        emit(std::move(st1));
+        IrInst br1;
+        br1.op = IrOp::Br;
+        br1.type = types_.void_ty();
+        br1.target_bb = done_bb;
+        br1.span = e.span;
+        emit(std::move(br1));
+
+        cur_bb_ = nil_bb;
+        ValueId nul = emit_const_null(ty, e.span);
+        IrInst st2;
+        st2.op = IrOp::Store;
+        st2.type = ty;
+        st2.operands = {slot, nul};
+        st2.span = e.span;
+        emit(std::move(st2));
+        IrInst br2;
+        br2.op = IrOp::Br;
+        br2.type = types_.void_ty();
+        br2.target_bb = done_bb;
+        br2.span = e.span;
+        emit(std::move(br2));
+
+        cur_bb_ = done_bb;
+        ValueId res = fn_->new_value(ty);
+        IrInst ld;
+        ld.op = IrOp::Load;
+        ld.result = res;
+        ld.type = ty;
+        ld.operands = {slot};
+        ld.span = e.span;
+        emit(std::move(ld));
+        if (arc_res) stmt_temps_.push_back({res, ty});
+        return res;
       }
       case ExprKind::Cast: {
         ValueId src = lower_expr(e.lhs);

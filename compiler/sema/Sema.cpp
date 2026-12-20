@@ -302,7 +302,12 @@ void Sema::resolve_single_func_sig(DeclId did, TypeId owner_type,
     sig.param_labels.push_back(p.external_label);
     sig.param_names.push_back(p.name);
     sig.param_ownership.push_back(p.ownership);
-    sig.param_types.push_back(resolve_type_ref(p.type));
+    TypeId pt = resolve_type_ref(p.type);
+    sig.param_types.push_back(pt);
+    sig.param_defaults.push_back(p.default_value);
+    if (p.default_value != kInvalidExpr) {
+      check_expr(p.default_value, pt);
+    }
   }
   if (sig.is_init || sig.is_deinit || d.return_type == kInvalidTypeRef) {
     sig.return_type = types_.void_ty();
@@ -568,7 +573,9 @@ int32_t Sema::instantiate_generic_func(DeclId decl_id,
     sig.param_labels.push_back(p.external_label);
     sig.param_names.push_back(p.name);
     sig.param_ownership.push_back(p.ownership);
-    sig.param_types.push_back(resolve_type_ref(p.type));
+    TypeId pt = resolve_type_ref(p.type);
+    sig.param_types.push_back(pt);
+    sig.param_defaults.push_back(p.default_value);
   }
   sig.return_type = (fn.return_type == kInvalidTypeRef)
                         ? types_.void_ty()
@@ -798,6 +805,29 @@ bool Sema::check_lvalue_mutable(ExprId eid, SourceSpan span) {
   return false;
 }
 
+bool Sema::stmt_unconditionally_exits(StmtId sid) const {
+  if (sid == kInvalidStmt || sid >= mod_.stmts.size()) return false;
+  const Stmt &s = mod_.stmts[sid];
+  switch (s.kind) {
+    case StmtKind::Return:
+    case StmtKind::Throw:
+    case StmtKind::Break:
+    case StmtKind::Continue:
+      return true;
+    case StmtKind::Block:
+      for (StmtId c : s.stmts) {
+        if (stmt_unconditionally_exits(c)) return true;
+      }
+      return false;
+    case StmtKind::If:
+      return s.else_body != kInvalidStmt &&
+             stmt_unconditionally_exits(s.then_body) &&
+             stmt_unconditionally_exits(s.else_body);
+    default:
+      return false;
+  }
+}
+
 void Sema::check_stmt(StmtId sid, bool &guarantees_return) {
   guarantees_return = false;
   if (sid == kInvalidStmt || sid >= mod_.stmts.size()) return;
@@ -878,6 +908,57 @@ void Sema::check_stmt(StmtId sid, bool &guarantees_return) {
       }
       if (s.else_body != kInvalidStmt) check_stmt(s.else_body, else_ret);
       guarantees_return = (s.else_body != kInvalidStmt) && then_ret && else_ret;
+      break;
+    }
+    case StmtKind::Guard: {
+      if (s.var_name != kInvalidSymbolId) {
+        TypeId opt_ty = synth_expr(s.init_expr);
+        TypeId inner_ty = types_.error_ty();
+        if (opt_ty != types_.error_ty()) {
+          if (types_.info(opt_ty).kind != TypeKind::Optional) {
+            diags_.error("S0018", mod_.exprs[s.init_expr].span,
+                         "'guard let' requires an optional expression, found '" +
+                             types_.format_type(opt_ty) + "'");
+          } else {
+            inner_ty = types_.info(opt_ty).inner;
+          }
+        }
+        res_.stmt_var_types[sid] = inner_ty;
+        bool else_ret = false;
+        check_stmt(s.else_body, else_ret);
+        if (!stmt_unconditionally_exits(s.else_body)) {
+          diags_.error("S0033", mod_.stmts[s.else_body].span,
+                       "'guard' else body must exit scope via return, throw, break, or continue");
+        }
+        define_local(Binding{s.var_name, inner_ty, s.is_mutable,
+                             OwnershipMod::Default, s.span});
+      } else {
+        TypeId ct = check_expr(s.cond, types_.bool_ty());
+        if (ct != types_.bool_ty() && ct != types_.error_ty()) {
+          diags_.error("S0012", mod_.exprs[s.cond].span,
+                       "guard condition must have type Bool, found '" +
+                           types_.format_type(ct) + "'");
+        }
+        bool else_ret = false;
+        check_stmt(s.else_body, else_ret);
+        if (!stmt_unconditionally_exits(s.else_body)) {
+          diags_.error("S0033", mod_.stmts[s.else_body].span,
+                       "'guard' else body must exit scope via return, throw, break, or continue");
+        }
+      }
+      break;
+    }
+    case StmtKind::RepeatWhile: {
+      ++loop_depth_;
+      bool body_ret = false;
+      check_stmt(s.then_body, body_ret);
+      --loop_depth_;
+      TypeId ct = check_expr(s.cond, types_.bool_ty());
+      if (ct != types_.bool_ty() && ct != types_.error_ty()) {
+        diags_.error("S0012", mod_.exprs[s.cond].span,
+                     "repeat-while condition must have type Bool, found '" +
+                         types_.format_type(ct) + "'");
+      }
       break;
     }
     case StmtKind::While: {
@@ -1408,10 +1489,18 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
       rc.can_throw = true;
       rc.error_type = sig.error_type;
     }
-    if (e.call_args.size() != sig.param_types.size()) {
+    size_t min_required = sig.param_types.size();
+    while (min_required > 0 && min_required <= sig.param_defaults.size() &&
+           sig.param_defaults[min_required - 1] != kInvalidExpr) {
+      --min_required;
+    }
+    if (e.call_args.size() < min_required || e.call_args.size() > sig.param_types.size()) {
       diags_.error("S0019", e.span,
                    display_name + " expects " +
-                       std::to_string(sig.param_types.size()) +
+                       (min_required == sig.param_types.size()
+                            ? std::to_string(sig.param_types.size())
+                            : (std::to_string(min_required) + ".." +
+                               std::to_string(sig.param_types.size()))) +
                        " argument(s), found " + std::to_string(e.call_args.size()));
       return false;
     }
@@ -1420,6 +1509,12 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
     inside_try_ = false;
     inside_await_ = false;
     for (size_t i = 0; i < sig.param_types.size(); ++i) {
+      if (i >= e.call_args.size()) {
+        ExprId def_expr = sig.param_defaults[i];
+        check_expr(def_expr, sig.param_types[i]);
+        rc.ordered_args.push_back(def_expr);
+        continue;
+      }
       SymbolId expected_lbl = sig.param_labels[i];
       if (e.call_args[i].label != kInvalidSymbolId &&
           (expected_lbl == sym_underscore_ || e.call_args[i].label != expected_lbl)) {
@@ -1869,6 +1964,23 @@ TypeId Sema::synth_expr(ExprId eid) {
       break;
     }
     case ExprKind::Binary: {
+      if (e.binary_op == BinaryOp::Coalesce) {
+        TypeId lt = synth_expr(e.lhs);
+        if (lt == types_.error_ty()) {
+          synth_expr(e.rhs);
+          result = types_.error_ty();
+        } else if (types_.info(lt).kind != TypeKind::Optional) {
+          diags_.error("S0018", e.span,
+                       "nil-coalescing operator requires an optional left-hand operand, found '" +
+                           types_.format_type(lt) + "'");
+          result = types_.error_ty();
+        } else {
+          TypeId inner = types_.info(lt).inner;
+          check_expr(e.rhs, inner);
+          result = inner;
+        }
+        break;
+      }
       if (e.binary_op == BinaryOp::LogAnd || e.binary_op == BinaryOp::LogOr) {
         check_expr(e.lhs, types_.bool_ty());
         check_expr(e.rhs, types_.bool_ty());
@@ -2038,7 +2150,60 @@ TypeId Sema::synth_expr(ExprId eid) {
       result = dst;
       break;
     }
-    case ExprKind::OptionalMember:
+    case ExprKind::Ternary: {
+      check_expr(e.lhs, types_.bool_ty());
+      TypeId rt = synth_expr(e.rhs);
+      if (rt == types_.error_ty()) {
+        synth_expr(e.else_expr);
+        result = types_.error_ty();
+      } else {
+        TypeId et = check_expr(e.else_expr, rt);
+        result = (et == types_.error_ty()) ? types_.error_ty() : rt;
+      }
+      break;
+    }
+    case ExprKind::OptionalMember: {
+      TypeId opt_ty = synth_expr(e.lhs);
+      if (opt_ty == types_.error_ty()) break;
+      if (types_.info(opt_ty).kind != TypeKind::Optional) {
+        diags_.error("S0018", e.span,
+                     "optional chaining '?.' requires an optional base, found '" +
+                         types_.format_type(opt_ty) + "'");
+        break;
+      }
+      TypeId base_ty = types_.info(opt_ty).inner;
+      const TypeInfo &ti = types_.info(base_ty);
+      if (ti.kind != TypeKind::Struct && ti.kind != TypeKind::Class) {
+        diags_.error("S0019", e.span,
+                     "type '" + types_.format_type(base_ty) +
+                         "' has no member '" + std::string(interner_.str(e.ident)) + "'");
+        break;
+      }
+      bool found = false;
+      for (uint32_t i = 0; i < ti.fields.size(); ++i) {
+        if (ti.fields[i].name == e.ident) {
+          if (ti.fields[i].is_private && current_self_ty_ != base_ty) {
+            diags_.error("S0032", e.span,
+                         "field '" + types_.format_type(base_ty) + "." +
+                             std::string(interner_.str(e.ident)) +
+                             "' is private and inaccessible here");
+          }
+          res_.member_field_idx[eid] = i;
+          TypeId fty = ti.fields[i].type;
+          result = (types_.info(fty).kind == TypeKind::Optional)
+                       ? fty
+                       : types_.intern_optional(fty);
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        diags_.error("S0019", e.span,
+                     "type '" + types_.format_type(base_ty) +
+                         "' has no field '" + std::string(interner_.str(e.ident)) + "'");
+      }
+      break;
+    }
     case ExprKind::Index:
     case ExprKind::ArrayLit:
       diags_.error("S0024", e.span, "expression form not yet lowered in current milestone");

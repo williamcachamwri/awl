@@ -37,7 +37,9 @@ enum class TokenKind : uint8_t {
   // Keywords - Control flow
   KwIf,
   KwElse,
+  KwGuard,
   KwWhile,
+  KwRepeat,
   KwFor,
   KwIn,
   KwSwitch,
