@@ -31,4 +31,5 @@ enable_testing()
 
 add_subdirectory(compiler/source)
 add_subdirectory(compiler/diagnostics)
+add_subdirectory(compiler/lexer)
 add_subdirectory(tests/unit)
