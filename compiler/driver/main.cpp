@@ -329,8 +329,19 @@ std::string emit_interface_source(const awl::ModuleAst &m,
   return os.str();
 }
 
-std::string discover_macos_sdk() {
-  FILE *pipe = popen("xcrun --sdk macosx --show-sdk-path 2>/dev/null", "r");
+// Maps an LLVM Apple triple to the xcrun SDK name.
+std::string sdk_name_for_triple(const std::string &triple) {
+  if (triple.find("-ios") != std::string::npos) {
+    return triple.find("simulator") != std::string::npos ? "iphonesimulator"
+                                                          : "iphoneos";
+  }
+  return "macosx";
+}
+
+std::string discover_sdk(const std::string &triple) {
+  std::string cmd = "xcrun --sdk " + sdk_name_for_triple(triple) +
+                    " --show-sdk-path 2>/dev/null";
+  FILE *pipe = popen(cmd.c_str(), "r");
   if (!pipe) return "";
   char buf[1024];
   std::string out;
@@ -444,11 +455,11 @@ bool compile_buffer_to_object(const std::string &display_name,
 int link_objects(const CliOptions &opts, const char *argv0,
                  const std::vector<std::string> &objects,
                  const std::string &out_exe) {
-  std::string sdk = opts.sdk_path.empty() ? discover_macos_sdk() : opts.sdk_path;
+  std::string sdk = opts.sdk_path.empty() ? discover_sdk(opts.target_triple) : opts.sdk_path;
   std::string rt = opts.runtime_lib.empty() ? discover_runtime_lib(argv0) : opts.runtime_lib;
 
   std::vector<std::string> link_cmd = {
-      "/usr/bin/clang", "-arch", "arm64", "-Wl,-dead_strip",
+      "/usr/bin/clang", "-target", opts.target_triple, "-Wl,-dead_strip",
   };
   if (!sdk.empty()) {
     link_cmd.push_back("-isysroot");
@@ -467,8 +478,10 @@ int link_objects(const CliOptions &opts, const char *argv0,
     link_cmd.push_back("-lobjc");
     link_cmd.push_back("-framework");
     link_cmd.push_back("Foundation");
-    link_cmd.push_back("-framework");
-    link_cmd.push_back("AppKit");
+    if (sdk_name_for_triple(opts.target_triple) == "macosx") {
+      link_cmd.push_back("-framework");
+      link_cmd.push_back("AppKit");
+    }
   }
   for (const auto &fw : opts.frameworks) {
     link_cmd.push_back("-framework");
