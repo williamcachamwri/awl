@@ -1,17 +1,15 @@
 # Verification Matrix
 
-Records formally checked properties, proof obligations, trusted assumptions,
-and exact verification boundaries (Section 13 & Section 56).
-
-No property is marked `Verified` until the proof checker executes against
-positive and intentionally false test cases and rejects every false proposition.
+Records implemented and planned formal verification coverage, proof obligations,
+trusted assumptions, and verification boundaries (Sections 13, 43, and 56).
 
 | Property | Formal Semantics | Proof Obligation | Proof Checker | Trusted Assumptions | Verification Boundary | Result | Known Limitations |
 |---|---|---|---|---|---|---|---|
-| Function preconditions (`requires`) | Awl IR contract semantics (planned) | Caller proves precondition at call site | Independent C++ Awl verifier (planned) | Awl frontend -> IR lowering, LLVM backend, CPU/OS | Source/Awl IR only; LLVM IR -> machine code unverified | Not started | Pending Milestone 5 |
-| Function postconditions (`ensures`) | Awl IR contract semantics (planned) | Callee proves postcondition on all return paths | Independent C++ Awl verifier (planned) | Same as above | Source/Awl IR only | Not started | Pending Milestone 5 |
-| Checked integer arithmetic / division by zero | Bit-vector / bounded integer semantics (planned) | Divisor != 0 and no overflow | Independent C++ Awl verifier (planned) | Same as above | Source/Awl IR only | Not started | Pending Milestone 5 |
-| Array/slice bounds safety | Index < length obligation (planned) | Bounds condition discharged statically or guarded | Independent C++ Awl verifier (planned) | Same as above | Source/Awl IR only | Not started | Pending Milestone 5 |
-| Loop invariants & termination | Inductive invariant + well-founded measure (planned) | Base case, step, decreasing measure >= 0 | Independent C++ Awl verifier (planned) | Same as above | Source/Awl IR only | Not started | Pending Milestone 5 |
-| Ownership & definite initialization | Awl IR ownership dataflow (planned) | No use-after-move, no double-drop, no conflicting mut borrow | Awl ownership analyzer (planned) | Safe subset excludes `unsafe` blocks and foreign callees | Awl IR | Not started | Does not rule out reference cycles |
-| Foreign (C / Objective-C / AppKit) calls | Axiomatic trust boundary | Caller satisfies declared boundary annotations | Boundary checker only | External frameworks are unverified foreign binaries | Stops at FFI call edge | Not started | Verifying caller never proves AppKit/UIKit |
+| Function preconditions (`requires`) | Path-sensitive symbolic + 128-bit interval semantics | Proved at `verified` call sites; assumed at callee entry | Independent C++20 `compiler/verification/` (`Verifier.cpp`) | Frontend/Sema -> verifier AST view, LLVM backend, CPU/OS | Source/AST contracts only; LLVM IR -> ARM64 unverified | Tested (positive + negative in `awl_verification_test`) | Non-linear arithmetic and heap aliasing not modeled |
+| Function postconditions (`ensures`) | Symbolic term equality + interval inclusion with `result` | Discharged on every reachable `return` path | Independent C++20 `Verifier.cpp` | Same as above | Source/AST contracts only | Tested (false postcondition rejected) | Does not yet support `old(x)` on `inout` params |
+| Integer division/modulo safety | Non-zero divisor + signed `MIN / -1` exclusion | `b != 0` (and signed min guard) at every `/` and `%` | Independent C++20 `Verifier.cpp` | Same as above | Source/AST contracts only | Tested (missing `b != 0` rejected with counterexample) | Does not cover unverified callers calling verified funcs without runtime guard |
+| Checked integer overflow freedom | Exact 128-bit interval arithmetic over target bit width | `[lo, hi]` contained in `[MIN_T, MAX_T]` at `+`, `-`, `*`, unary `-` | Independent C++20 `Verifier.cpp` | Same as above | Source/AST contracts only | Tested (unbounded `UInt32` add rejected) | Conservative interval widening on non-linear/multi-var dependencies |
+| Explicit assertions (`assert`) | Logical entailment under path facts | Discharged under step budget | Independent C++20 `Verifier.cpp` | Same as above | Source/AST contracts only | Tested (`assert 1 == 2` rejected) | Incomplete for complex quantifiers (never unsoundly accepts) |
+| Unsafe axioms (`assume`) | Explicit trust boundary | Allowed ONLY inside `unsafe { ... }`; logged in `VerificationReport::axioms` | `Sema.cpp` + `Verifier.cpp` | Programmer-asserted axiom trusted explicitly | Recorded in axiom ledger | Tested (`assume` outside `unsafe` rejected by Sema) | Soundness depends on validity of user-written `unsafe` axiom |
+| Ownership & definite initialization | Flow-sensitive state lattice (`Uninit`, `Init`, `Moved`, `BorrowedParam`) | Rejects uninit read, use-after-move, double-move, loop move, `inout` alias, borrow escape | `compiler/ownership/OwnershipChecker.cpp` | Safe subset excludes `unsafe` blocks and foreign calls | Typed AST/CFG | Tested (6 test groups under Debug/Release/ASan/TSan) | Does not rule out reference cycles; partial struct-field moves pending |
+| Foreign (C / Objective-C / AppKit) calls | Unverified foreign trust boundary | `verified func` rejects calls to unverified/extern functions | `Sema.cpp` + `Verifier.cpp` | Foreign libraries unverified | Stops at FFI call edge | Tested (verified calling unverified rejected) | Verifying caller never proves AppKit/Foundation correctness |
