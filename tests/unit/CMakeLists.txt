@@ -9,3 +9,9 @@ target_link_libraries(awl_lexer_test
   PRIVATE awl_lexer awl_compiler_flags
 )
 add_test(NAME awl_lexer_test COMMAND awl_lexer_test)
+
+add_executable(awl_parser_test parser_test.cpp)
+target_link_libraries(awl_parser_test
+  PRIVATE awl_parser awl_compiler_flags
+)
+add_test(NAME awl_parser_test COMMAND awl_parser_test)
