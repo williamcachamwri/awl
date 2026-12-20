@@ -1,0 +1,83 @@
+{
+  "awlc": "awlc 0.1.0-alpha (LLVM 23.1.7, target arm64-apple-macosx15.0.0)",
+  "swiftc": "Apple Swift version 6.4 (swiftlang-6.4.0.23.5 clang-2100.3.23.3)",
+  "awl": {
+    "files": 20,
+    "clean_O0": {
+      "median_ms": 83.78,
+      "min_ms": 83.713,
+      "max_ms": 236.934,
+      "samples_ms": [
+        236.934,
+        83.713,
+        83.78
+      ]
+    },
+    "incremental_leaf_body_edit_O0": {
+      "median_ms": 70.613,
+      "min_ms": 69.077,
+      "max_ms": 75.629,
+      "samples_ms": [
+        75.629,
+        70.778,
+        70.613,
+        69.47,
+        69.077
+      ]
+    },
+    "incremental_shared_struct_edit_O0": {
+      "median_ms": 81.62,
+      "min_ms": 78.123,
+      "max_ms": 100.676,
+      "samples_ms": [
+        100.676,
+        78.123,
+        81.62
+      ]
+    }
+  },
+  "swift": {
+    "files": 20,
+    "clean_Onone": {
+      "samples": [
+        550.492,
+        539.767,
+        475.317
+      ],
+      "median_ms": 539.767,
+      "mean_ms": 521.859,
+      "min_ms": 475.317,
+      "max_ms": 550.492,
+      "p95_ms": 550.492,
+      "stdev_ms": 40.662
+    },
+    "incremental_leaf_body_edit_Onone": {
+      "samples": [
+        223.846,
+        251.878,
+        229.252,
+        219.5,
+        225.276
+      ],
+      "median_ms": 225.276,
+      "mean_ms": 229.95,
+      "min_ms": 219.5,
+      "max_ms": 251.878,
+      "p95_ms": 251.878,
+      "stdev_ms": 12.744
+    },
+    "incremental_shared_struct_edit_Onone": {
+      "samples": [
+        578.636,
+        539.052,
+        561.981
+      ],
+      "median_ms": 561.981,
+      "mean_ms": 559.89,
+      "min_ms": 539.052,
+      "max_ms": 578.636,
+      "p95_ms": 578.636,
+      "stdev_ms": 19.875
+    }
+  }
+}
