@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Audit Awl Git commit history and report accounting toward the 1,000-commit goal."""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import importlib.machinery
+import importlib.util
+
+TARGET_COMMITS = 1000
+
+
+def load_checker():
+    checker_path = Path(__file__).resolve().parent / "check-commits"
+    loader = importlib.machinery.SourceFileLoader("check_commits", str(checker_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def run_git(args: list[str], cwd: str | None = None) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Audit Awl Git history compliance and accounting.")
+    parser.add_argument("--baseline", default=None, help="Baseline commit hash (defaults to root commit).")
+    parser.add_argument("--head", default="HEAD", help="Head revision (default: HEAD).")
+    parser.add_argument("--repo", default=None, help="Repository path.")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+    args = parser.parse_args()
+
+    checker = load_checker()
+    roots = run_git(["rev-list", "--max-parents=0", args.head], args.repo).splitlines()
+    baseline = args.baseline or roots[0]
+    current = run_git(["rev-parse", args.head], args.repo)
+
+    raw = subprocess.run(
+        ["git", "log", "--format=%H%x1f%s%x1f%b%x1e", args.head],
+        cwd=args.repo,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    ).stdout
+
+    entries = [e for e in raw.split("\x1e") if e.strip()]
+    total = 0
+    valid = 0
+    invalid = 0
+    scope_violations = 0
+    empty_commits = 0
+    excluded_imported = 0
+    breaking_changes = 0
+    by_type: collections.Counter[str] = collections.Counter()
+    invalid_details: list[dict[str, str]] = []
+
+    for entry in entries:
+        parts = entry.strip("\n").split("\x1f")
+        if len(parts) < 3:
+            continue
+        commit_hash, subject, body = parts[0], parts[1], parts[2]
+        if "Imported-From:" in body:
+            excluded_imported += 1
+            continue
+        total += 1
+        is_empty = checker.is_empty_commit(commit_hash, args.repo)
+        if is_empty:
+            empty_commits += 1
+        violations = checker.validate_message(commit_hash, subject, body)
+        if checker.SCOPE_RE.match(subject):
+            scope_violations += 1
+        if violations or is_empty:
+            invalid += 1
+            for v in violations:
+                invalid_details.append({"commit": commit_hash[:12], "subject": subject, "reason": v.reason})
+            if is_empty:
+                invalid_details.append({"commit": commit_hash[:12], "subject": subject, "reason": "empty commit"})
+        else:
+            valid += 1
+            m = checker.SUBJECT_RE.match(subject)
+            if m:
+                by_type[m.group(1)] += 1
+                if m.group(2) == "!":
+                    breaking_changes += 1
+
+    remaining = max(0, TARGET_COMMITS - valid)
+    report = {
+        "baseline_revision": baseline,
+        "current_revision": current,
+        "total_relevant_commits": total,
+        "valid_conventional_commits": valid,
+        "invalid_commit_messages": invalid,
+        "scope_violations": scope_violations,
+        "empty_commits": empty_commits,
+        "excluded_imported_commits": excluded_imported,
+        "breaking_changes": breaking_changes,
+        "distribution_by_type": dict(sorted(by_type.items())),
+        "remaining_commit_target": remaining,
+        "invalid_details": invalid_details,
+    }
+
+    if args.as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Baseline revision:          {report['baseline_revision']}")
+        print(f"Current revision:           {report['current_revision']}")
+        print(f"Total relevant commits:     {report['total_relevant_commits']}")
+        print(f"Valid Conventional Commits: {report['valid_conventional_commits']}")
+        print(f"Invalid commit messages:    {report['invalid_commit_messages']}")
+        print(f"Scope violations:           {report['scope_violations']}")
+        print(f"Empty commits:              {report['empty_commits']}")
+        print(f"Excluded imported commits:  {report['excluded_imported_commits']}")
+        print(f"Breaking changes:           {report['breaking_changes']}")
+        print(f"Remaining target (of 1000): {report['remaining_commit_target']}")
+        print("Distribution by type:")
+        for k, v in report["distribution_by_type"].items():
+            print(f"  {k:10s} {v}")
+        if invalid_details:
+            print("Violations:")
+            for item in invalid_details:
+                print(f"  {item['commit']} {item['subject']!r}: {item['reason']}")
+
+    return 0 if invalid == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
