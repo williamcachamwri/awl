@@ -1,0 +1,172 @@
+#include "TypeSystem.h"
+
+#include <limits>
+
+namespace awl {
+
+TypeRegistry::TypeRegistry(StringInterner &interner) : interner_(interner) {
+  error_ty_ = add_builtin(TypeKind::Error, "<error>", 0, 1);
+  void_ty_ = add_builtin(TypeKind::Void, "Void", 0, 1);
+  bool_ty_ = add_builtin(TypeKind::Bool, "Bool", 1, 1);
+  i8_ty_ = add_builtin(TypeKind::Int8, "Int8", 1, 1);
+  i16_ty_ = add_builtin(TypeKind::Int16, "Int16", 2, 2);
+  i32_ty_ = add_builtin(TypeKind::Int32, "Int32", 4, 4);
+  i64_ty_ = add_builtin(TypeKind::Int64, "Int64", 8, 8);
+  u8_ty_ = add_builtin(TypeKind::UInt8, "UInt8", 1, 1);
+  u16_ty_ = add_builtin(TypeKind::UInt16, "UInt16", 2, 2);
+  u32_ty_ = add_builtin(TypeKind::UInt32, "UInt32", 4, 4);
+  u64_ty_ = add_builtin(TypeKind::UInt64, "UInt64", 8, 8);
+  f32_ty_ = add_builtin(TypeKind::Float32, "Float32", 4, 4);
+  f64_ty_ = add_builtin(TypeKind::Float64, "Float64", 8, 8);
+  // String: { ptr, i64 len } = 16B on ARM64
+  string_ty_ = add_builtin(TypeKind::String, "String", 16, 8);
+  raw_ptr_ty_ = add_builtin(TypeKind::RawPtr, "RawPointer", 8, 8);
+  objc_id_ty_ = add_builtin(TypeKind::ObjCId, "ObjCObject", 8, 8);
+
+  // ARM64 aliases: Int == Int64, UInt == UInt64
+  builtins_[interner_.intern("Int")] = i64_ty_;
+  builtins_[interner_.intern("UInt")] = u64_ty_;
+  builtins_[interner_.intern("Double")] = f64_ty_;
+  builtins_[interner_.intern("Float")] = f32_ty_;
+}
+
+TypeId TypeRegistry::add_builtin(TypeKind kind, const char *name, uint32_t size,
+                                 uint32_t align) {
+  TypeId id = static_cast<TypeId>(types_.size());
+  SymbolId sym = interner_.intern(name);
+  TypeInfo ti;
+  ti.kind = kind;
+  ti.name = sym;
+  ti.size = size;
+  ti.align = align;
+  types_.push_back(std::move(ti));
+  builtins_[sym] = id;
+  return id;
+}
+
+TypeId TypeRegistry::lookup_builtin(SymbolId name) const {
+  auto it = builtins_.find(name);
+  return it != builtins_.end() ? it->second : kInvalidTypeId;
+}
+
+TypeId TypeRegistry::intern_optional(TypeId inner) {
+  auto it = optional_cache_.find(inner);
+  if (it != optional_cache_.end()) return it->second;
+  const TypeInfo &inner_info = types_[inner];
+  TypeInfo ti;
+  ti.kind = TypeKind::Optional;
+  ti.inner = inner;
+  ti.is_noncopyable = inner_info.is_noncopyable;
+  // Niche optimization: reference/pointer types use null as nil.
+  if (inner_info.kind == TypeKind::Class || inner_info.kind == TypeKind::ObjCId ||
+      inner_info.kind == TypeKind::RawPtr) {
+    ti.size = 8;
+    ti.align = 8;
+  } else {
+    uint32_t a = std::max<uint32_t>(1, inner_info.align);
+    uint32_t padded = (inner_info.size + a - 1) / a * a;
+    ti.size = padded + a;
+    ti.align = a;
+  }
+  TypeId id = static_cast<TypeId>(types_.size());
+  types_.push_back(std::move(ti));
+  optional_cache_[inner] = id;
+  return id;
+}
+
+TypeId TypeRegistry::register_nominal(TypeInfo info) {
+  TypeId id = static_cast<TypeId>(types_.size());
+  types_.push_back(std::move(info));
+  return id;
+}
+
+bool TypeRegistry::is_signed_int(TypeId id) const {
+  if (id >= types_.size()) return false;
+  switch (types_[id].kind) {
+    case TypeKind::Int8:
+    case TypeKind::Int16:
+    case TypeKind::Int32:
+    case TypeKind::Int64:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool TypeRegistry::is_unsigned_int(TypeId id) const {
+  if (id >= types_.size()) return false;
+  switch (types_[id].kind) {
+    case TypeKind::UInt8:
+    case TypeKind::UInt16:
+    case TypeKind::UInt32:
+    case TypeKind::UInt64:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool TypeRegistry::is_integer(TypeId id) const {
+  return is_signed_int(id) || is_unsigned_int(id);
+}
+
+bool TypeRegistry::is_float(TypeId id) const {
+  if (id >= types_.size()) return false;
+  return types_[id].kind == TypeKind::Float32 ||
+         types_[id].kind == TypeKind::Float64;
+}
+
+bool TypeRegistry::is_refcounted(TypeId id) const {
+  if (id >= types_.size()) return false;
+  return types_[id].kind == TypeKind::Class ||
+         types_[id].kind == TypeKind::ObjCId;
+}
+
+bool TypeRegistry::is_noncopyable(TypeId id) const {
+  if (id >= types_.size()) return false;
+  return types_[id].is_noncopyable;
+}
+
+uint32_t TypeRegistry::int_bit_width(TypeId id) const {
+  if (id >= types_.size()) return 0;
+  switch (types_[id].kind) {
+    case TypeKind::Int8:
+    case TypeKind::UInt8: return 8;
+    case TypeKind::Int16:
+    case TypeKind::UInt16: return 16;
+    case TypeKind::Int32:
+    case TypeKind::UInt32: return 32;
+    case TypeKind::Int64:
+    case TypeKind::UInt64: return 64;
+    default: return 0;
+  }
+}
+
+bool TypeRegistry::fits_int_literal(TypeId id, uint64_t val, bool negated) const {
+  if (!is_integer(id)) return false;
+  uint32_t bits = int_bit_width(id);
+  if (is_unsigned_int(id)) {
+    if (negated && val != 0) return false;
+    if (bits == 64) return true;
+    return val <= ((1ull << bits) - 1ull);
+  }
+  // Signed integer
+  uint64_t max_pos = (bits == 64) ? static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
+                                  : ((1ull << (bits - 1)) - 1ull);
+  uint64_t max_neg = (bits == 64) ? (1ull << 63) : (1ull << (bits - 1));
+  return negated ? (val <= max_neg) : (val <= max_pos);
+}
+
+std::string TypeRegistry::format_type(TypeId id) const {
+  if (id >= types_.size()) return "<invalid>";
+  const TypeInfo &ti = types_[id];
+  if (ti.kind == TypeKind::Optional) {
+    return format_type(ti.inner) + "?";
+  }
+  if (ti.name != kInvalidSymbolId) {
+    return std::string(interner_.str(ti.name));
+  }
+  return "<anon>";
+}
+
+}  // namespace awl

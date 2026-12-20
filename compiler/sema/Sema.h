@@ -1,0 +1,112 @@
+#pragma once
+
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+#include "Ast.h"
+#include "DiagnosticEngine.h"
+#include "TypeSystem.h"
+
+namespace awl {
+
+enum class CallTargetKind : uint8_t {
+  Invalid = 0,
+  Function,
+  StructCtor,
+  ClassCtor,
+  EnumVariant,
+  PrimitiveCast,
+  BuiltinPrintInt,
+  BuiltinPrintFloat,
+  BuiltinPrintStr,
+};
+
+struct ResolvedCall {
+  CallTargetKind kind = CallTargetKind::Invalid;
+  DeclId func_decl = kInvalidDecl;
+  TypeId target_type = kInvalidTypeId;
+  uint32_t variant_tag = 0;
+  // Reordered argument ExprIds matching callee parameter order
+  std::vector<ExprId> ordered_args;
+};
+
+struct FuncSig {
+  DeclId decl_id = kInvalidDecl;
+  SymbolId name = kInvalidSymbolId;
+  std::string link_name;
+  uint32_t flags = 0;
+  std::vector<SymbolId> param_labels;
+  std::vector<SymbolId> param_names;
+  std::vector<OwnershipMod> param_ownership;
+  std::vector<TypeId> param_types;
+  TypeId return_type = kInvalidTypeId;
+  bool can_throw = false;
+  TypeId error_type = kInvalidTypeId;
+};
+
+struct SemaResult {
+  std::vector<TypeId> expr_types;
+  std::vector<TypeId> stmt_var_types;
+  std::unordered_map<SymbolId, TypeId> named_types;
+  std::unordered_map<SymbolId, DeclId> functions;
+  std::unordered_map<DeclId, FuncSig> func_sigs;
+  std::unordered_map<ExprId, ResolvedCall> calls;
+  std::unordered_map<ExprId, uint32_t> member_field_idx;
+  std::unordered_map<ExprId, uint32_t> enum_variant_tag;
+};
+
+class Sema {
+ public:
+  Sema(const ModuleAst &mod, StringInterner &interner, TypeRegistry &types,
+       DiagnosticEngine &diags);
+
+  SemaResult analyze();
+
+ private:
+  struct Binding {
+    SymbolId name = kInvalidSymbolId;
+    TypeId type = kInvalidTypeId;
+    bool is_mutable = false;
+    OwnershipMod ownership = OwnershipMod::Default;
+    SourceSpan decl_span;
+  };
+
+  void collect_top_level_decls();
+  void resolve_nominal_layouts();
+  bool compute_struct_layout(TypeId tid, std::vector<uint8_t> &visit_state,
+                             SourceSpan span);
+  void resolve_func_signatures();
+  void check_func_body(const Decl &fn);
+  void check_contract_expr(ExprId expr, const FuncSig &sig, bool allow_result);
+
+  void check_stmt(StmtId sid, bool &guarantees_return);
+  TypeId check_expr(ExprId eid, TypeId expected);
+  TypeId synth_expr(ExprId eid);
+  TypeId check_call(const Expr &e, ExprId eid);
+  bool check_lvalue_mutable(ExprId eid, SourceSpan span);
+
+  TypeId resolve_type_ref(TypeRefId ref, uint32_t depth = 0);
+  void push_scope();
+  void pop_scope();
+  bool define_local(Binding b);
+  const Binding *lookup_local(SymbolId name) const;
+
+  const ModuleAst &mod_;
+  StringInterner &interner_;
+  TypeRegistry &types_;
+  DiagnosticEngine &diags_;
+  SemaResult res_;
+
+  std::vector<std::unordered_map<SymbolId, Binding>> scopes_;
+  TypeId current_return_ty_ = kInvalidTypeId;
+  bool in_verified_func_ = false;
+  bool in_unsafe_block_ = false;
+  uint32_t loop_depth_ = 0;
+  SymbolId sym_result_ = kInvalidSymbolId;
+  SymbolId sym_print_int_ = kInvalidSymbolId;
+  SymbolId sym_print_float_ = kInvalidSymbolId;
+  SymbolId sym_print_str_ = kInvalidSymbolId;
+};
+
+}  // namespace awl
