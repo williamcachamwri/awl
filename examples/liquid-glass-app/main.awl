@@ -1,0 +1,93 @@
+// Native macOS 26/27 Liquid Glass application written in Awl.
+// Uses Apple's real AppKit NSGlassEffectView + NSGlassEffectContainerView +
+// NSBezelStyleGlass + effectIsInteractive with zero Swift runtime linkage.
+//
+// Build .app bundle:
+//   awl bundle examples/liquid-glass-app/main.awl \
+//     --target arm64-apple-macosx26.0 \
+//     --name AwlGlass --id org.awl-lang.AwlGlass -o build/AwlGlass.app
+import Foundation
+import AppKit
+import QuartzCore
+
+extern func awl_appkit_run_glass_window(
+  title_utf8: RawPointer,
+  heading_utf8: RawPointer,
+  subtitle_utf8: RawPointer,
+  controller_class: RawPointer,
+  corner_radius: Float64,
+  start_clear: Int32,
+  interactive: Int32,
+  initial_value: Int64
+) -> Int32
+
+struct GlassEffect {
+  var cornerRadius: Float64
+  var clearStyle: Bool
+  var interactive: Bool
+}
+
+verified func safe_inc(value: Int64) -> Int64
+  requires value >= -1000000
+  requires value < 1000000
+  ensures result == value + 1
+{
+  return value + 1
+}
+
+verified func safe_dec(value: Int64) -> Int64
+  requires value > -1000000
+  requires value <= 1000000
+  ensures result == value - 1
+{
+  return value - 1
+}
+
+@objc
+class AwlGlassController: NSObject {
+  func increment(value: Int64) -> Int64 {
+    if value >= -1000000 && value < 1000000 {
+      return safe_inc(value: value)
+    }
+    return value
+  }
+
+  func decrement(value: Int64) -> Int64 {
+    if value > -1000000 && value <= 1000000 {
+      return safe_dec(value: value)
+    }
+    return value
+  }
+}
+
+@MainActor
+func run_glass_app(effect: GlassEffect) -> Int32 {
+  var clear_flag: Int32 = 0
+  if effect.clearStyle {
+    clear_flag = 1
+  }
+  var interactive_flag: Int32 = 0
+  if effect.interactive {
+    interactive_flag = 1
+  }
+  var rc: Int32 = 0
+  unsafe {
+    rc = awl_appkit_run_glass_window(
+      title_utf8: cstr("Awl Liquid Glass"),
+      heading_utf8: cstr("Awl Liquid Glass"),
+      subtitle_utf8: cstr("Native ARM64 AppKit • Zero Swift Runtime"),
+      controller_class: cstr("AwlGlassController"),
+      corner_radius: effect.cornerRadius,
+      start_clear: clear_flag,
+      interactive: interactive_flag,
+      initial_value: 0
+    )
+  }
+  return rc
+}
+
+@MainActor
+func main() -> Int32 {
+  let glass = GlassEffect(cornerRadius: 24.0, clearStyle: false, interactive: true)
+  return run_glass_app(effect: glass)
+}

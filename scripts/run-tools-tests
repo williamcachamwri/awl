@@ -178,4 +178,12 @@ plutil -lint "$TMP/AwlHello.app/Contents/Info.plist" >/dev/null
 codesign --verify --strict "$TMP/AwlHello.app"
 "$AWL_ABI" --inspect "$TMP/AwlHello.app/Contents/MacOS/AwlHello" | grep -q "Swift runtime linkage: NONE (OK)"
 AWL_APP_SMOKE_TEST=1 "$TMP/AwlHello.app/Contents/MacOS/AwlHello" | grep -q "SMOKE_OK count=1 label=Count: 1"
-echo "PASS native macOS Metal, Core Animation, AppKit Counter, and AwlHello apps"
+
+"$AWL" bundle "$REPO_ROOT/examples/liquid-glass-app/main.awl" \
+  --target arm64-apple-macosx26.0 \
+  --name AwlGlass --id org.awl-lang.AwlGlass -o "$TMP/AwlGlass.app"
+plutil -lint "$TMP/AwlGlass.app/Contents/Info.plist" >/dev/null
+codesign --verify --strict "$TMP/AwlGlass.app"
+"$AWL_ABI" --inspect "$TMP/AwlGlass.app/Contents/MacOS/AwlGlass" | grep -q "Swift runtime linkage: NONE (OK)"
+AWL_APP_SMOKE_TEST=1 "$TMP/AwlGlass.app/Contents/MacOS/AwlGlass" | grep -q "GLASS_SMOKE_OK glass=NSGlassEffectView container=NSGlassEffectContainerView interactive=1 count=1"
+echo "PASS native macOS Metal, Core Animation, AppKit Counter, AwlHello, and AwlGlass apps"

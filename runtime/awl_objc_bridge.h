@@ -53,6 +53,19 @@ int32_t awl_appkit_run_counter_window(const char *title_utf8,
                                       const char *selector_utf8,
                                       int64_t initial_value);
 
+// Launches a native macOS 26/27 Liquid Glass AppKit window using
+// NSGlassEffectView, NSGlassEffectContainerView, and NSBezelStyleGlass.
+// Dispatches +1/-1 actions to an Awl @objc controller class implementing
+// `-(int64_t)increment:(int64_t)` and `-(int64_t)decrement:(int64_t)`.
+int32_t awl_appkit_run_glass_window(const char *title_utf8,
+                                    const char *heading_utf8,
+                                    const char *subtitle_utf8,
+                                    const char *controller_class,
+                                    double corner_radius,
+                                    int32_t start_clear,
+                                    int32_t interactive,
+                                    int64_t initial_value);
+
 #ifdef __cplusplus
 }
 #endif
