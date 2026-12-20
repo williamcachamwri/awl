@@ -167,13 +167,16 @@ class FuncOwnershipChecker {
         std::unordered_set<SymbolId> mut_borrowed;
         std::unordered_set<SymbolId> any_accessed;
 
-        const FuncSig *sig =
-            ((rc.kind == CallTargetKind::Function ||
-              rc.kind == CallTargetKind::Method ||
-              rc.kind == CallTargetKind::ClassCtor) &&
-             rc.func_decl != kInvalidDecl)
-                ? &sema_.func_sigs.at(rc.func_decl)
-                : nullptr;
+        const FuncSig *sig = nullptr;
+        if (rc.spec_index >= 0 &&
+            static_cast<size_t>(rc.spec_index) < sema_.specializations.size()) {
+          sig = &sema_.specializations[static_cast<size_t>(rc.spec_index)].sig;
+        } else if ((rc.kind == CallTargetKind::Function ||
+                    rc.kind == CallTargetKind::Method ||
+                    rc.kind == CallTargetKind::ClassCtor) &&
+                   rc.func_decl != kInvalidDecl) {
+          sig = &sema_.func_sigs.at(rc.func_decl);
+        }
 
         if (rc.kind == CallTargetKind::Method && rc.receiver != kInvalidExpr) {
           SymbolId recv_root = root_ident(rc.receiver);
@@ -474,13 +477,14 @@ bool check_ownership(const ModuleAst &mod, const SemaResult &sema,
   FuncOwnershipChecker checker(mod, sema, interner, types, diags);
   for (DeclId did : mod.top_level) {
     const Decl &d = mod.decls[did];
-    if (d.kind == DeclKind::Func && d.body != kInvalidStmt) {
+    if (d.kind == DeclKind::Func && d.body != kInvalidStmt &&
+        d.generic_params.empty()) {
       auto it = sema.func_sigs.find(did);
       if (it != sema.func_sigs.end()) {
         checker.check_func(d, it->second);
       }
-    } else if (d.kind == DeclKind::Struct || d.kind == DeclKind::Class ||
-               d.kind == DeclKind::Enum) {
+    } else if ((d.kind == DeclKind::Struct && d.generic_params.empty()) ||
+               d.kind == DeclKind::Class || d.kind == DeclKind::Enum) {
       for (DeclId mem_id : d.members) {
         const Decl &mem = mod.decls[mem_id];
         if (mem.kind == DeclKind::Func && mem.body != kInvalidStmt) {

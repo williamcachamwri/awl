@@ -276,4 +276,42 @@ AWL_TEST(sema_typed_throws_try_and_do_catch) {
   }
 }
 
+AWL_TEST(sema_bounded_generics_and_specialization_cache) {
+  SourceManager sm;
+  StringInterner interner;
+  TypeRegistry types(interner);
+
+  {
+    DiagnosticEngine d;
+    auto res = run_sema(
+        "struct Pair<A, B> { var first: A; var second: B }\n"
+        "func identity<T>(x: T) -> T { return x }\n"
+        "func flip<A, B>(p: Pair<A, B>) -> Pair<B, A> {\n"
+        "  return Pair(first: p.second, second: p.first)\n"
+        "}\n"
+        "func run() -> Int64 {\n"
+        "  let a = identity(x: 10)\n"
+        "  let b = identity(x: 20)\n"
+        "  let p: Pair<Int64, Float64> = Pair(first: a + b, second: 3.5)\n"
+        "  let q = flip(p: p)\n"
+        "  return q.second\n"
+        "}\n",
+        sm, interner, d, types);
+    AWL_CHECK(!d.has_errors());
+    // identity<Int64> called twice must cache to 1 specialization; flip<Int64, Float64> is 1 more => 2 total
+    AWL_CHECK_EQ(res.specializations.size(), 2u);
+  }
+  {
+    // Unbounded recursive generic expansion must hit depth cap 64 (S0028)
+    DiagnosticEngine d;
+    run_sema(
+        "struct Wrap<T> { var inner: T }\n"
+        "func blowup<T>(x: T) -> Int { return blowup(x: Wrap(inner: x)) }\n"
+        "func trigger() -> Int { return blowup(x: 1) }\n",
+        sm, interner, d, types);
+    AWL_CHECK(d.has_errors());
+    AWL_CHECK(d.format_all(sm).find("S0028") != std::string::npos);
+  }
+}
+
 int main() { return awl::test::run_all_tests(); }

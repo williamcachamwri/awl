@@ -70,6 +70,7 @@ struct TypeInfo {
   std::vector<FieldLayout> fields;
   std::vector<EnumVariantInfo> variants;
   std::vector<TypeId> param_types;
+  std::vector<TypeId> generic_args;
   TypeId return_type = kInvalidTypeId;
 };
 

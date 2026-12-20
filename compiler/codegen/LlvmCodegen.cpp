@@ -733,7 +733,8 @@ class LlvmEmitter {
             }
             break;
           case IrOp::RetErr: {
-            llvm::Value *err_out = lf->getArg(lf->arg_size() - 1);
+            llvm::Value *err_out =
+                lf->getArg(static_cast<unsigned>(lf->arg_size() - 1));
             builder_.CreateStore(vals[inst.operands[0]], err_out);
             llvm::Value *err_flag = llvm::ConstantInt::getTrue(ctx_);
             if (fn.return_type == types_.void_ty()) {

@@ -7,6 +7,7 @@ namespace awl {
 namespace {
 
 constexpr uint32_t kMaxTypeResolveDepth = 128;
+constexpr uint32_t kMaxGenericDepth = 64;
 
 uint32_t align_up(uint32_t v, uint32_t align) {
   if (align <= 1) return v;
@@ -36,10 +37,11 @@ SemaResult Sema::analyze() {
 
   for (DeclId did : mod_.top_level) {
     const Decl &d = mod_.decls[did];
-    if (d.kind == DeclKind::Func && d.body != kInvalidStmt) {
+    if (d.kind == DeclKind::Func && d.body != kInvalidStmt &&
+        d.generic_params.empty()) {
       check_func_body(did);
-    } else if (d.kind == DeclKind::Struct || d.kind == DeclKind::Class ||
-               d.kind == DeclKind::Enum) {
+    } else if ((d.kind == DeclKind::Struct && d.generic_params.empty()) ||
+               d.kind == DeclKind::Class || d.kind == DeclKind::Enum) {
       for (DeclId mem_id : d.members) {
         const Decl &mem = mod_.decls[mem_id];
         if (mem.kind == DeclKind::Func && mem.body != kInvalidStmt) {
@@ -54,9 +56,17 @@ SemaResult Sema::analyze() {
 void Sema::collect_top_level_decls() {
   for (DeclId did : mod_.top_level) {
     const Decl &d = mod_.decls[did];
-    if (d.kind == DeclKind::Struct || d.kind == DeclKind::Class ||
-        d.kind == DeclKind::Enum) {
-      if (res_.named_types.count(d.name)) {
+    if (d.kind == DeclKind::Struct && !d.generic_params.empty()) {
+      if (res_.generic_structs.count(d.name) || res_.named_types.count(d.name)) {
+        diags_.error("S0001", d.span,
+                     "duplicate type declaration '" +
+                         std::string(interner_.str(d.name)) + "'");
+        continue;
+      }
+      res_.generic_structs[d.name] = did;
+    } else if (d.kind == DeclKind::Struct || d.kind == DeclKind::Class ||
+               d.kind == DeclKind::Enum) {
+      if (res_.named_types.count(d.name) || res_.generic_structs.count(d.name)) {
         diags_.error("S0001", d.span,
                      "duplicate type declaration '" +
                          std::string(interner_.str(d.name)) + "'");
@@ -76,8 +86,16 @@ void Sema::collect_top_level_decls() {
       }
       TypeId tid = types_.register_nominal(std::move(ti));
       res_.named_types[d.name] = tid;
+    } else if (d.kind == DeclKind::Func && !d.generic_params.empty()) {
+      if (res_.generic_funcs.count(d.name) || res_.functions.count(d.name)) {
+        diags_.error("S0002", d.span,
+                     "duplicate function declaration '" +
+                         std::string(interner_.str(d.name)) + "'");
+        continue;
+      }
+      res_.generic_funcs[d.name] = did;
     } else if (d.kind == DeclKind::Func) {
-      if (res_.functions.count(d.name)) {
+      if (res_.functions.count(d.name) || res_.generic_funcs.count(d.name)) {
         diags_.error("S0002", d.span,
                      "duplicate function declaration '" +
                          std::string(interner_.str(d.name)) + "'");
@@ -153,7 +171,7 @@ void Sema::resolve_nominal_layouts() {
   std::vector<uint8_t> visit_state(res_.named_types.size() + 64, 0);
   for (DeclId did : mod_.top_level) {
     const Decl &d = mod_.decls[did];
-    if (d.kind == DeclKind::Struct) {
+    if (d.kind == DeclKind::Struct && d.generic_params.empty()) {
       TypeId tid = res_.named_types[d.name];
       if (tid >= visit_state.size()) visit_state.resize(tid + 1, 0);
       compute_struct_layout(tid, visit_state, d.span);
@@ -279,10 +297,10 @@ void Sema::resolve_single_func_sig(DeclId did, TypeId owner_type) {
 void Sema::resolve_func_signatures() {
   for (DeclId did : mod_.top_level) {
     const Decl &d = mod_.decls[did];
-    if (d.kind == DeclKind::Func) {
+    if (d.kind == DeclKind::Func && d.generic_params.empty()) {
       resolve_single_func_sig(did, kInvalidTypeId);
-    } else if (d.kind == DeclKind::Struct || d.kind == DeclKind::Class ||
-               d.kind == DeclKind::Enum) {
+    } else if ((d.kind == DeclKind::Struct && d.generic_params.empty()) ||
+               d.kind == DeclKind::Class || d.kind == DeclKind::Enum) {
       auto nit = res_.named_types.find(d.name);
       if (nit == res_.named_types.end()) continue;
       TypeId tid = nit->second;
@@ -309,6 +327,29 @@ TypeId Sema::resolve_type_ref(TypeRefId ref, uint32_t depth) {
                                       : types_.intern_optional(inner);
   }
   if (tr.kind == TypeRefKind::Named) {
+    auto gpit = type_param_env_.find(tr.name);
+    if (gpit != type_param_env_.end()) return gpit->second;
+
+    auto gsit = res_.generic_structs.find(tr.name);
+    if (gsit != res_.generic_structs.end()) {
+      const Decl &gd = mod_.decls[gsit->second];
+      if (tr.args.size() != gd.generic_params.size()) {
+        diags_.error("S0028", tr.span,
+                     "generic struct '" + std::string(interner_.str(tr.name)) +
+                         "' expects " + std::to_string(gd.generic_params.size()) +
+                         " type argument(s), found " + std::to_string(tr.args.size()));
+        return types_.error_ty();
+      }
+      std::vector<TypeId> resolved_args;
+      resolved_args.reserve(tr.args.size());
+      for (TypeRefId arg_ref : tr.args) {
+        TypeId at = resolve_type_ref(arg_ref, depth + 1);
+        if (at == types_.error_ty()) return types_.error_ty();
+        resolved_args.push_back(at);
+      }
+      return instantiate_generic_struct(gsit->second, resolved_args, tr.span);
+    }
+
     TypeId builtin = types_.lookup_builtin(tr.name);
     if (builtin != kInvalidTypeId) return builtin;
     auto it = res_.named_types.find(tr.name);
@@ -319,6 +360,254 @@ TypeId Sema::resolve_type_ref(TypeRefId ref, uint32_t depth) {
   }
   diags_.error("S0006", tr.span, "unsupported type form in current milestone");
   return types_.error_ty();
+}
+
+TypeId Sema::instantiate_generic_struct(DeclId decl_id,
+                                        const std::vector<TypeId> &args,
+                                        SourceSpan span) {
+  std::string key = std::to_string(decl_id) + ":";
+  for (size_t i = 0; i < args.size(); ++i) {
+    if (i) key += ",";
+    key += std::to_string(args[i]);
+  }
+  auto cit = generic_struct_cache_.find(key);
+  if (cit != generic_struct_cache_.end()) return cit->second;
+
+  if (generic_depth_ >= kMaxGenericDepth) {
+    diags_.error("S0028", span,
+                 "generic instantiation depth exceeded maximum limit of 64");
+    return types_.error_ty();
+  }
+
+  const Decl &gd = mod_.decls[decl_id];
+  std::string full_name = std::string(interner_.str(gd.name)) + "<";
+  for (size_t i = 0; i < args.size(); ++i) {
+    if (i) full_name += ",";
+    full_name += types_.format_type(args[i]);
+  }
+  full_name += ">";
+
+  TypeInfo ti;
+  ti.kind = TypeKind::Struct;
+  ti.name = interner_.intern(full_name);
+  ti.decl_id = decl_id;
+  ti.is_noncopyable = has_flag(gd.flags, DeclFlags::Noncopyable);
+  ti.generic_args = args;
+  TypeId tid = types_.register_nominal(std::move(ti));
+  generic_struct_cache_[key] = tid;
+
+  ++generic_depth_;
+  auto saved_env = std::move(type_param_env_);
+  type_param_env_.clear();
+  for (size_t i = 0; i < gd.generic_params.size() && i < args.size(); ++i) {
+    type_param_env_[gd.generic_params[i].name] = args[i];
+  }
+
+  std::vector<FieldLayout> fields;
+  uint32_t offset = 0;
+  uint32_t max_align = 1;
+  bool any_noncopyable = has_flag(gd.flags, DeclFlags::Noncopyable);
+  for (DeclId mem_id : gd.members) {
+    const Decl &mem = mod_.decls[mem_id];
+    if (mem.kind != DeclKind::Field) continue;
+    TypeId ft = resolve_type_ref(mem.field_type);
+    if (ft == types_.error_ty()) continue;
+    const TypeInfo &fti = types_.info(ft);
+    uint32_t fa = std::max<uint32_t>(1, fti.align);
+    offset = align_up(offset, fa);
+    fields.push_back(FieldLayout{mem.name, ft, offset, mem.is_mutable, mem.is_weak});
+    offset += fti.size;
+    max_align = std::max(max_align, fa);
+    if (fti.is_noncopyable) any_noncopyable = true;
+  }
+
+  type_param_env_ = std::move(saved_env);
+  --generic_depth_;
+
+  TypeInfo &mut_ti = types_.mut_info(tid);
+  mut_ti.fields = std::move(fields);
+  mut_ti.align = max_align;
+  mut_ti.size = align_up(offset, max_align);
+  mut_ti.is_noncopyable = any_noncopyable;
+  res_.instantiated_structs.push_back(tid);
+  return tid;
+}
+
+void Sema::infer_generic_bindings(
+    TypeRefId pattern, TypeId actual,
+    const std::unordered_map<SymbolId, size_t> &gp_index,
+    std::vector<TypeId> &inferred) const {
+  if (pattern == kInvalidTypeRef || actual == types_.error_ty()) return;
+  const TypeRef &tr = mod_.types[pattern];
+  if (tr.kind == TypeRefKind::Named) {
+    auto it = gp_index.find(tr.name);
+    if (it != gp_index.end()) {
+      if (inferred[it->second] == kInvalidTypeId) {
+        inferred[it->second] = actual;
+      }
+      return;
+    }
+    if (!tr.args.empty()) {
+      const TypeInfo &ati = types_.info(actual);
+      if (ati.generic_args.size() == tr.args.size()) {
+        for (size_t i = 0; i < tr.args.size(); ++i) {
+          infer_generic_bindings(tr.args[i], ati.generic_args[i], gp_index, inferred);
+        }
+      }
+    }
+  } else if (tr.kind == TypeRefKind::Optional &&
+             types_.info(actual).kind == TypeKind::Optional) {
+    infer_generic_bindings(tr.inner, types_.info(actual).inner, gp_index, inferred);
+  }
+}
+
+int32_t Sema::instantiate_generic_func(DeclId decl_id,
+                                       const std::vector<TypeId> &args,
+                                       SourceSpan span) {
+  std::string key = std::to_string(decl_id) + ":";
+  for (size_t i = 0; i < args.size(); ++i) {
+    if (i) key += ",";
+    key += std::to_string(args[i]);
+  }
+  auto cit = generic_func_cache_.find(key);
+  if (cit != generic_func_cache_.end()) return static_cast<int32_t>(cit->second);
+
+  if (generic_depth_ >= kMaxGenericDepth) {
+    diags_.error("S0028", span,
+                 "generic function instantiation depth exceeded maximum limit of 64");
+    return -1;
+  }
+
+  const Decl &fn = mod_.decls[decl_id];
+  uint32_t spec_idx = static_cast<uint32_t>(res_.specializations.size());
+  res_.specializations.emplace_back();
+  generic_func_cache_[key] = spec_idx;
+
+  ++generic_depth_;
+  // Save outer semantic state & expression/stmt overlays.
+  auto saved_scopes = std::move(scopes_);
+  auto saved_env = std::move(type_param_env_);
+  auto saved_ret = current_return_ty_;
+  auto saved_self = current_self_ty_;
+  auto saved_err = current_error_ty_;
+  auto saved_do_err = do_inferred_err_ty_;
+  auto saved_in_do = in_do_block_;
+  auto saved_in_try = inside_try_;
+  auto saved_in_init = in_init_;
+  auto saved_verified = in_verified_func_;
+  auto saved_unsafe = in_unsafe_block_;
+  auto saved_loop = loop_depth_;
+  auto saved_defer = defer_depth_;
+  auto saved_defer_base = defer_loop_base_;
+
+  auto saved_expr_types = std::move(res_.expr_types);
+  auto saved_stmt_var_types = std::move(res_.stmt_var_types);
+  auto saved_calls = std::move(res_.calls);
+  auto saved_members = std::move(res_.member_field_idx);
+  auto saved_enum_tags = std::move(res_.enum_variant_tag);
+  auto saved_sw_tags = std::move(res_.switch_case_tags);
+
+  scopes_.clear();
+  type_param_env_.clear();
+  for (size_t i = 0; i < fn.generic_params.size() && i < args.size(); ++i) {
+    type_param_env_[fn.generic_params[i].name] = args[i];
+  }
+
+  res_.expr_types.assign(mod_.exprs.size(), types_.error_ty());
+  res_.stmt_var_types.assign(mod_.stmts.size(), types_.error_ty());
+  res_.calls.clear();
+  res_.member_field_idx.clear();
+  res_.enum_variant_tag.clear();
+  res_.switch_case_tags.clear();
+
+  FuncSig sig;
+  sig.decl_id = decl_id;
+  sig.name = fn.name;
+  sig.flags = fn.flags;
+  sig.link_name = "awl_spec_" + std::string(interner_.str(fn.name));
+  for (TypeId at : args) sig.link_name += "_" + std::to_string(at);
+  for (const auto &p : fn.params) {
+    sig.param_labels.push_back(p.external_label);
+    sig.param_names.push_back(p.name);
+    sig.param_ownership.push_back(p.ownership);
+    sig.param_types.push_back(resolve_type_ref(p.type));
+  }
+  sig.return_type = (fn.return_type == kInvalidTypeRef)
+                        ? types_.void_ty()
+                        : resolve_type_ref(fn.return_type);
+  sig.can_throw = fn.can_throw;
+  if (fn.error_type != kInvalidTypeRef) {
+    sig.error_type = resolve_type_ref(fn.error_type);
+  } else if (fn.can_throw) {
+    sig.error_type = types_.i64_ty();
+  }
+
+  res_.specializations[spec_idx].template_decl = decl_id;
+  res_.specializations[spec_idx].type_args = args;
+  res_.specializations[spec_idx].sig = sig;
+
+  current_return_ty_ = sig.return_type;
+  current_self_ty_ = kInvalidTypeId;
+  current_error_ty_ = sig.can_throw ? sig.error_type : kInvalidTypeId;
+  in_do_block_ = false;
+  do_inferred_err_ty_ = kInvalidTypeId;
+  inside_try_ = false;
+  in_init_ = false;
+  in_verified_func_ = has_flag(fn.flags, DeclFlags::Verified);
+  in_unsafe_block_ = false;
+  loop_depth_ = 0;
+  defer_depth_ = 0;
+  defer_loop_base_ = 0;
+
+  push_scope();
+  for (size_t i = 0; i < fn.params.size(); ++i) {
+    bool is_mut = (fn.params[i].ownership == OwnershipMod::Inout);
+    define_local(Binding{sig.param_names[i], sig.param_types[i], is_mut,
+                         sig.param_ownership[i], fn.params[i].span});
+  }
+  bool returns = false;
+  if (fn.body != kInvalidStmt) check_stmt(fn.body, returns);
+  if (sig.return_type != types_.void_ty() && !returns) {
+    diags_.error("S0008", fn.span,
+                 "missing return in generic function '" +
+                     std::string(interner_.str(fn.name)) + "'");
+  }
+  pop_scope();
+
+  // Save specialization results (re-index because nested specializations may have reallocated vector!).
+  GenericSpecialization &sp = res_.specializations[spec_idx];
+  sp.expr_types = std::move(res_.expr_types);
+  sp.stmt_var_types = std::move(res_.stmt_var_types);
+  sp.calls = std::move(res_.calls);
+  sp.member_field_idx = std::move(res_.member_field_idx);
+  sp.enum_variant_tag = std::move(res_.enum_variant_tag);
+  sp.switch_case_tags = std::move(res_.switch_case_tags);
+
+  // Restore outer state.
+  res_.expr_types = std::move(saved_expr_types);
+  res_.stmt_var_types = std::move(saved_stmt_var_types);
+  res_.calls = std::move(saved_calls);
+  res_.member_field_idx = std::move(saved_members);
+  res_.enum_variant_tag = std::move(saved_enum_tags);
+  res_.switch_case_tags = std::move(saved_sw_tags);
+
+  scopes_ = std::move(saved_scopes);
+  type_param_env_ = std::move(saved_env);
+  current_return_ty_ = saved_ret;
+  current_self_ty_ = saved_self;
+  current_error_ty_ = saved_err;
+  do_inferred_err_ty_ = saved_do_err;
+  in_do_block_ = saved_in_do;
+  inside_try_ = saved_in_try;
+  in_init_ = saved_in_init;
+  in_verified_func_ = saved_verified;
+  in_unsafe_block_ = saved_unsafe;
+  loop_depth_ = saved_loop;
+  defer_depth_ = saved_defer;
+  defer_loop_base_ = saved_defer_base;
+  --generic_depth_;
+
+  return static_cast<int32_t>(spec_idx);
 }
 
 void Sema::push_scope() { scopes_.emplace_back(); }
@@ -1252,6 +1541,105 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
       res_.calls[eid] = std::move(rc);
       return tid;
     }
+  }
+
+  // Generic struct type-inferred constructor: Pair(first: 1, second: 2.0)
+  auto gsit = res_.generic_structs.find(name);
+  if (gsit != res_.generic_structs.end()) {
+    const Decl &gd = mod_.decls[gsit->second];
+    std::vector<DeclId> field_decls;
+    for (DeclId mid : gd.members) {
+      if (mod_.decls[mid].kind == DeclKind::Field) field_decls.push_back(mid);
+    }
+    if (e.call_args.size() != field_decls.size()) {
+      diags_.error("S0019", e.span,
+                   "constructor for '" + std::string(interner_.str(name)) +
+                       "' expects " + std::to_string(field_decls.size()) +
+                       " argument(s), found " + std::to_string(e.call_args.size()));
+      return types_.error_ty();
+    }
+    std::unordered_map<SymbolId, size_t> gp_idx;
+    for (size_t i = 0; i < gd.generic_params.size(); ++i) {
+      gp_idx[gd.generic_params[i].name] = i;
+    }
+    std::vector<TypeId> inferred(gd.generic_params.size(), kInvalidTypeId);
+    for (size_t i = 0; i < field_decls.size(); ++i) {
+      TypeId at = synth_expr(e.call_args[i].value);
+      infer_generic_bindings(mod_.decls[field_decls[i]].field_type, at, gp_idx, inferred);
+    }
+    for (size_t i = 0; i < inferred.size(); ++i) {
+      if (inferred[i] == kInvalidTypeId) {
+        diags_.error("S0028", e.span,
+                     "cannot infer generic type parameter '" +
+                         std::string(interner_.str(gd.generic_params[i].name)) + "'");
+        return types_.error_ty();
+      }
+    }
+    TypeId tid = instantiate_generic_struct(gsit->second, inferred, e.span);
+    if (tid == types_.error_ty()) return types_.error_ty();
+    const TypeInfo &ti = types_.info(tid);
+    ResolvedCall rc;
+    rc.kind = CallTargetKind::StructCtor;
+    rc.target_type = tid;
+    for (size_t i = 0; i < ti.fields.size(); ++i) {
+      if (e.call_args[i].label != kInvalidSymbolId &&
+          e.call_args[i].label != ti.fields[i].name) {
+        diags_.error("S0019", e.call_args[i].span,
+                     "argument label '" +
+                         std::string(interner_.str(e.call_args[i].label)) +
+                         "' does not match field '" +
+                         std::string(interner_.str(ti.fields[i].name)) + "'");
+      }
+      check_expr(e.call_args[i].value, ti.fields[i].type);
+      rc.ordered_args.push_back(e.call_args[i].value);
+    }
+    res_.calls[eid] = std::move(rc);
+    return tid;
+  }
+
+  // Generic function call with local type argument inference
+  auto gfit = res_.generic_funcs.find(name);
+  if (gfit != res_.generic_funcs.end()) {
+    const Decl &gf = mod_.decls[gfit->second];
+    if (e.call_args.size() != gf.params.size()) {
+      diags_.error("S0019", e.span,
+                   "generic function '" + std::string(interner_.str(name)) +
+                       "' expects " + std::to_string(gf.params.size()) +
+                       " argument(s), found " + std::to_string(e.call_args.size()));
+      return types_.error_ty();
+    }
+    std::unordered_map<SymbolId, size_t> gp_idx;
+    for (size_t i = 0; i < gf.generic_params.size(); ++i) {
+      gp_idx[gf.generic_params[i].name] = i;
+    }
+    std::vector<TypeId> inferred(gf.generic_params.size(), kInvalidTypeId);
+    for (size_t i = 0; i < gf.params.size(); ++i) {
+      ExprId ae = e.call_args[i].value;
+      TypeId at = synth_expr(ae);
+      infer_generic_bindings(gf.params[i].type, at, gp_idx, inferred);
+    }
+    for (size_t i = 0; i < inferred.size(); ++i) {
+      if (inferred[i] == kInvalidTypeId) {
+        diags_.error("S0028", e.span,
+                     "cannot infer generic type parameter '" +
+                         std::string(interner_.str(gf.generic_params[i].name)) +
+                         "' in call to '" + std::string(interner_.str(name)) + "'");
+        return types_.error_ty();
+      }
+    }
+    int32_t spec_idx = instantiate_generic_func(gfit->second, inferred, e.span);
+    if (spec_idx < 0) return types_.error_ty();
+    FuncSig sig_copy = res_.specializations[static_cast<size_t>(spec_idx)].sig;
+    ResolvedCall rc;
+    rc.kind = CallTargetKind::Function;
+    rc.func_decl = gfit->second;
+    rc.spec_index = spec_idx;
+    if (!check_sig_args(sig_copy, rc,
+                        "generic function '" + std::string(interner_.str(name)) + "'")) {
+      return types_.error_ty();
+    }
+    res_.calls[eid] = std::move(rc);
+    return sig_copy.return_type;
   }
 
   // Direct function call

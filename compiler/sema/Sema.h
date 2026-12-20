@@ -27,6 +27,7 @@ enum class CallTargetKind : uint8_t {
 struct ResolvedCall {
   CallTargetKind kind = CallTargetKind::Invalid;
   DeclId func_decl = kInvalidDecl;
+  int32_t spec_index = -1;
   TypeId target_type = kInvalidTypeId;
   ExprId receiver = kInvalidExpr;
   uint32_t variant_tag = 0;
@@ -53,10 +54,24 @@ struct FuncSig {
   TypeId error_type = kInvalidTypeId;
 };
 
+struct GenericSpecialization {
+  DeclId template_decl = kInvalidDecl;
+  std::vector<TypeId> type_args;
+  FuncSig sig;
+  std::vector<TypeId> expr_types;
+  std::vector<TypeId> stmt_var_types;
+  std::unordered_map<ExprId, ResolvedCall> calls;
+  std::unordered_map<ExprId, uint32_t> member_field_idx;
+  std::unordered_map<ExprId, uint32_t> enum_variant_tag;
+  std::unordered_map<StmtId, std::vector<uint32_t>> switch_case_tags;
+};
+
 struct SemaResult {
   std::vector<TypeId> expr_types;
   std::vector<TypeId> stmt_var_types;
   std::unordered_map<SymbolId, TypeId> named_types;
+  std::unordered_map<SymbolId, DeclId> generic_structs;
+  std::unordered_map<SymbolId, DeclId> generic_funcs;
   std::unordered_map<SymbolId, DeclId> functions;
   std::unordered_map<DeclId, FuncSig> func_sigs;
   std::unordered_map<TypeId, std::unordered_map<SymbolId, DeclId>> methods;
@@ -66,6 +81,8 @@ struct SemaResult {
   std::unordered_map<ExprId, uint32_t> member_field_idx;
   std::unordered_map<ExprId, uint32_t> enum_variant_tag;
   std::unordered_map<StmtId, std::vector<uint32_t>> switch_case_tags;
+  std::vector<TypeId> instantiated_structs;
+  std::vector<GenericSpecialization> specializations;
 };
 
 class Sema {
@@ -100,6 +117,16 @@ class Sema {
   bool check_lvalue_mutable(ExprId eid, SourceSpan span);
 
   TypeId resolve_type_ref(TypeRefId ref, uint32_t depth = 0);
+  TypeId instantiate_generic_struct(DeclId decl_id,
+                                    const std::vector<TypeId> &args,
+                                    SourceSpan span);
+  int32_t instantiate_generic_func(DeclId decl_id,
+                                   const std::vector<TypeId> &args,
+                                   SourceSpan span);
+  void infer_generic_bindings(
+      TypeRefId pattern, TypeId actual,
+      const std::unordered_map<SymbolId, size_t> &gp_index,
+      std::vector<TypeId> &inferred) const;
   void push_scope();
   void pop_scope();
   bool define_local(Binding b);
@@ -112,6 +139,10 @@ class Sema {
   SemaResult res_;
 
   std::vector<std::unordered_map<SymbolId, Binding>> scopes_;
+  std::unordered_map<SymbolId, TypeId> type_param_env_;
+  std::unordered_map<std::string, TypeId> generic_struct_cache_;
+  std::unordered_map<std::string, uint32_t> generic_func_cache_;
+  uint32_t generic_depth_ = 0;
   TypeId current_return_ty_ = kInvalidTypeId;
   TypeId current_self_ty_ = kInvalidTypeId;
   TypeId current_error_ty_ = kInvalidTypeId;

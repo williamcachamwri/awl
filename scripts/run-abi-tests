@@ -61,3 +61,10 @@ echo "PASS native payload enum and switch tests (-O0 and -O2)"
 "$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/typed_errors_e2e.awl" -o "$TMP/typed_err_O2"
 "$TMP/typed_err_O2"
 echo "PASS native typed throws(E) and do-catch tests (-O0 and -O2)"
+
+# 8. Native bounded generic structs and function monomorphization (-O0 and -O2)
+"$AWLC" -O0 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/generics_e2e.awl" -o "$TMP/generics_O0"
+"$TMP/generics_O0"
+"$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/generics_e2e.awl" -o "$TMP/generics_O2"
+"$TMP/generics_O2"
+echo "PASS native generic struct and function monomorphization tests (-O0 and -O2)"

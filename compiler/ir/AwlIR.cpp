@@ -86,20 +86,26 @@ class IrLowerer {
  public:
   IrLowerer(const ModuleAst &mod, const SemaResult &sema,
             const StringInterner &interner, const TypeRegistry &types)
-      : mod_(mod), sema_(sema), interner_(interner), types_(types) {}
+      : mod_(mod), sema_(sema), interner_(interner), types_(types) {
+    bind_top_sema();
+  }
 
   IrModule run() {
     IrModule out;
     out.string_literals = mod_.string_literals;
+    for (TypeId inst_tid : sema_.instantiated_structs) {
+      out.struct_types.push_back(inst_tid);
+    }
     for (DeclId did : mod_.top_level) {
       const Decl &d = mod_.decls[did];
-      if (d.kind == DeclKind::Struct) {
+      if (d.kind == DeclKind::Struct && d.generic_params.empty()) {
         auto it = sema_.named_types.find(d.name);
         if (it != sema_.named_types.end()) {
           out.struct_types.push_back(it->second);
           for (DeclId mem_id : d.members) {
             if (mod_.decls[mem_id].kind == DeclKind::Func) {
-              out.functions.push_back(lower_func(mem_id, mod_.decls[mem_id]));
+              out.functions.push_back(lower_func(mem_id, mod_.decls[mem_id],
+                                                 sema_.func_sigs.at(mem_id)));
             }
           }
         }
@@ -110,7 +116,8 @@ class IrLowerer {
           out.class_types.push_back(ctid);
           for (DeclId mem_id : d.members) {
             if (mod_.decls[mem_id].kind == DeclKind::Func) {
-              out.functions.push_back(lower_func(mem_id, mod_.decls[mem_id]));
+              out.functions.push_back(lower_func(mem_id, mod_.decls[mem_id],
+                                                 sema_.func_sigs.at(mem_id)));
             }
           }
           out.functions.push_back(synthesize_class_deinit(ctid, d.span));
@@ -121,14 +128,21 @@ class IrLowerer {
           out.enum_types.push_back(it->second);
           for (DeclId mem_id : d.members) {
             if (mod_.decls[mem_id].kind == DeclKind::Func) {
-              out.functions.push_back(lower_func(mem_id, mod_.decls[mem_id]));
+              out.functions.push_back(lower_func(mem_id, mod_.decls[mem_id],
+                                                 sema_.func_sigs.at(mem_id)));
             }
           }
         }
-      } else if (d.kind == DeclKind::Func) {
-        out.functions.push_back(lower_func(did, d));
+      } else if (d.kind == DeclKind::Func && d.generic_params.empty()) {
+        out.functions.push_back(lower_func(did, d, sema_.func_sigs.at(did)));
       }
     }
+    for (const GenericSpecialization &sp : sema_.specializations) {
+      bind_spec_sema(sp);
+      out.functions.push_back(
+          lower_func(sp.template_decl, mod_.decls[sp.template_decl], sp.sig));
+    }
+    bind_top_sema();
     return out;
   }
 
@@ -345,9 +359,26 @@ class IrLowerer {
     return fn;
   }
 
-  IrFunction lower_func(DeclId did, const Decl &d) {
+  void bind_top_sema() {
+    cur_expr_types_ = &sema_.expr_types;
+    cur_stmt_var_types_ = &sema_.stmt_var_types;
+    cur_calls_ = &sema_.calls;
+    cur_member_field_idx_ = &sema_.member_field_idx;
+    cur_enum_variant_tag_ = &sema_.enum_variant_tag;
+    cur_switch_case_tags_ = &sema_.switch_case_tags;
+  }
+
+  void bind_spec_sema(const GenericSpecialization &sp) {
+    cur_expr_types_ = &sp.expr_types;
+    cur_stmt_var_types_ = &sp.stmt_var_types;
+    cur_calls_ = &sp.calls;
+    cur_member_field_idx_ = &sp.member_field_idx;
+    cur_enum_variant_tag_ = &sp.enum_variant_tag;
+    cur_switch_case_tags_ = &sp.switch_case_tags;
+  }
+
+  IrFunction lower_func(DeclId /*did*/, const Decl &d, const FuncSig &sig) {
     IrFunction fn;
-    const FuncSig &sig = sema_.func_sigs.at(did);
     fn.name = std::string(interner_.str(d.name));
     fn.link_name = sig.link_name;
     fn.flags = d.flags;
@@ -493,10 +524,10 @@ class IrLowerer {
       return self_slot_.addr;
     }
     if (e.kind == ExprKind::Member) {
-      auto fit = sema_.member_field_idx.find(eid);
-      if (fit == sema_.member_field_idx.end()) return kInvalidValue;
-      TypeId base_ty = sema_.expr_types[e.lhs];
-      TypeId fty = sema_.expr_types[eid];
+      auto fit = (*cur_member_field_idx_).find(eid);
+      if (fit == (*cur_member_field_idx_).end()) return kInvalidValue;
+      TypeId base_ty = (*cur_expr_types_)[e.lhs];
+      TypeId fty = (*cur_expr_types_)[eid];
       if (types_.info(base_ty).kind == TypeKind::Class) {
         ValueId obj = lower_expr(e.lhs);
         if (obj == kInvalidValue) return kInvalidValue;
@@ -532,7 +563,7 @@ class IrLowerer {
   ValueId lower_owned_expr(ExprId eid, TypeId target_ty) {
     if (eid == kInvalidExpr) return kInvalidValue;
     const Expr &e = mod_.exprs[eid];
-    TypeId ety = sema_.expr_types[eid];
+    TypeId ety = (*cur_expr_types_)[eid];
 
     if (!is_arc(target_ty) && !is_arc(ety)) {
       return lower_expr(eid);
@@ -634,7 +665,7 @@ class IrLowerer {
         pop_scope(s.span);
         break;
       case StmtKind::VarDecl: {
-        TypeId ty = sema_.stmt_var_types[sid];
+        TypeId ty = (*cur_stmt_var_types_)[sid];
         ValueId slot = fn_->new_value(ty);
         IrInst alloc;
         alloc.op = IrOp::Alloca;
@@ -673,8 +704,8 @@ class IrLowerer {
       }
       case StmtKind::If: {
         if (s.var_name != kInvalidSymbolId) {
-          TypeId opt_ty = sema_.expr_types[s.init_expr];
-          TypeId inner_ty = sema_.stmt_var_types[sid];
+          TypeId opt_ty = (*cur_expr_types_)[s.init_expr];
+          TypeId inner_ty = (*cur_stmt_var_types_)[sid];
           ValueId opt_v = lower_owned_expr(s.init_expr, opt_ty);
           flush_stmt_temps(s.span);
 
@@ -814,8 +845,8 @@ class IrLowerer {
         emit(std::move(enter));
 
         if (s.var_name != kInvalidSymbolId) {
-          TypeId opt_ty = sema_.expr_types[s.init_expr];
-          TypeId inner_ty = sema_.stmt_var_types[sid];
+          TypeId opt_ty = (*cur_expr_types_)[s.init_expr];
+          TypeId inner_ty = (*cur_stmt_var_types_)[sid];
 
           cur_bb_ = header_bb;
           ValueId opt_v = lower_owned_expr(s.init_expr, opt_ty);
@@ -918,7 +949,7 @@ class IrLowerer {
       case StmtKind::ForIn: {
         const Expr &rng = mod_.exprs[s.init_expr];
         bool is_closed = (rng.binary_op == BinaryOp::RangeClosed);
-        TypeId elem_ty = sema_.stmt_var_types[sid];
+        TypeId elem_ty = (*cur_stmt_var_types_)[sid];
         ValueId start_v = lower_expr(rng.lhs);
         ValueId end_v = lower_expr(rng.rhs);
         flush_stmt_temps(s.span);
@@ -1183,7 +1214,7 @@ class IrLowerer {
       case StmtKind::Switch: {
         ValueId subj = lower_expr(s.cond);
         flush_stmt_temps(s.span);
-        TypeId subj_ty = sema_.expr_types[s.cond];
+        TypeId subj_ty = (*cur_expr_types_)[s.cond];
         const TypeInfo &sti = types_.info(subj_ty);
         bool is_enum = (sti.kind == TypeKind::Enum);
 
@@ -1201,8 +1232,8 @@ class IrLowerer {
           disc_ty = types_.i32_ty();
         }
 
-        const auto *case_tags = (is_enum && sema_.switch_case_tags.count(sid))
-                                    ? &sema_.switch_case_tags.at(sid)
+        const auto *case_tags = (is_enum && (*cur_switch_case_tags_).count(sid))
+                                    ? &(*cur_switch_case_tags_).at(sid)
                                     : nullptr;
 
         size_t ncases = s.switch_cases.size();
@@ -1355,7 +1386,7 @@ class IrLowerer {
         break;
       }
       case StmtKind::DoCatch: {
-        TypeId err_ty = sema_.stmt_var_types[sid];
+        TypeId err_ty = (*cur_stmt_var_types_)[sid];
         ValueId err_slot = fn_->new_value(err_ty);
         IrInst alloc;
         alloc.op = IrOp::Alloca;
@@ -1484,7 +1515,7 @@ class IrLowerer {
         break;
       }
       case StmtKind::Assign: {
-        TypeId ty = sema_.expr_types[s.target];
+        TypeId ty = (*cur_expr_types_)[s.target];
         if (s.assign_op == AssignOp::Assign && is_arc(ty)) {
           // Evaluate RHS (+1) BEFORE loading/releasing old LHS so `cur = cur.next`
           // and `x = x` never free the object prematurely!
@@ -1585,7 +1616,7 @@ class IrLowerer {
         }
         break;
       case StmtKind::Throw: {
-        TypeId ety = sema_.expr_types[s.value];
+        TypeId ety = (*cur_expr_types_)[s.value];
         ValueId ev = is_arc(ety) ? lower_owned_expr(s.value, ety) : lower_expr(s.value);
         emit_throw_value(ev, ety, s.span);
         stmt_temps_.clear();
@@ -1620,7 +1651,7 @@ class IrLowerer {
       }
       if (inner.kind == ExprKind::Ident || inner.kind == ExprKind::Self) {
         ValueId v = lower_expr(inner_id);
-        return coerce_niche(v, sema_.expr_types[inner_id], param_ty, sp);
+        return coerce_niche(v, (*cur_expr_types_)[inner_id], param_ty, sp);
       }
       // Rvalue or class field expression: keep +1 alive until statement end.
       ValueId owned = lower_owned_expr(inner_id, param_ty);
@@ -1628,14 +1659,14 @@ class IrLowerer {
       return owned;
     }
     ValueId v = lower_expr(ae);
-    return coerce_niche(v, sema_.expr_types[ae], param_ty, sp);
+    return coerce_niche(v, (*cur_expr_types_)[ae], param_ty, sp);
   }
 
   ValueId lower_call_raw(const Expr &e, ExprId eid) {
-    auto cit = sema_.calls.find(eid);
-    if (cit == sema_.calls.end()) return kInvalidValue;
+    auto cit = (*cur_calls_).find(eid);
+    if (cit == (*cur_calls_).end()) return kInvalidValue;
     const ResolvedCall &rc = cit->second;
-    TypeId ty = sema_.expr_types[eid];
+    TypeId ty = (*cur_expr_types_)[eid];
 
     if (rc.kind == CallTargetKind::PrimitiveCast) {
       ValueId src = lower_expr(rc.ordered_args[0]);
@@ -1759,7 +1790,10 @@ class IrLowerer {
       return obj;
     }
     if (rc.kind == CallTargetKind::Function || rc.kind == CallTargetKind::Method) {
-      const FuncSig &sig = sema_.func_sigs.at(rc.func_decl);
+      const FuncSig &sig =
+          (rc.spec_index >= 0)
+              ? sema_.specializations[static_cast<size_t>(rc.spec_index)].sig
+              : sema_.func_sigs.at(rc.func_decl);
       std::vector<ValueId> args;
       if (rc.kind == CallTargetKind::Method) {
         args.push_back(lower_call_arg(rc.receiver, sig.owner_type,
@@ -1861,7 +1895,7 @@ class IrLowerer {
   ValueId lower_expr(ExprId eid) {
     if (eid == kInvalidExpr) return kInvalidValue;
     const Expr &e = mod_.exprs[eid];
-    TypeId ty = sema_.expr_types[eid];
+    TypeId ty = (*cur_expr_types_)[eid];
 
     switch (e.kind) {
       case ExprKind::IntLit: {
@@ -2035,8 +2069,8 @@ class IrLowerer {
 
         ValueId lv = lower_expr(e.lhs);
         ValueId rv = lower_expr(e.rhs);
-        TypeId lty = sema_.expr_types[e.lhs];
-        TypeId rty = sema_.expr_types[e.rhs];
+        TypeId lty = (*cur_expr_types_)[e.lhs];
+        TypeId rty = (*cur_expr_types_)[e.rhs];
         rv = coerce_niche(rv, rty, lty, e.span);
         lv = coerce_niche(lv, lty, rty, e.span);
 
@@ -2075,8 +2109,8 @@ class IrLowerer {
         return r;
       }
       case ExprKind::Member: {
-        auto eit = sema_.enum_variant_tag.find(eid);
-        if (eit != sema_.enum_variant_tag.end()) {
+        auto eit = (*cur_enum_variant_tag_).find(eid);
+        if (eit != (*cur_enum_variant_tag_).end()) {
           ValueId r = fn_->new_value(ty);
           IrInst ci;
           if (types_.info(ty).enum_payload_size > 0) {
@@ -2092,9 +2126,9 @@ class IrLowerer {
           emit(std::move(ci));
           return r;
         }
-        auto fit = sema_.member_field_idx.find(eid);
-        if (fit == sema_.member_field_idx.end()) return kInvalidValue;
-        TypeId base_ty = sema_.expr_types[e.lhs];
+        auto fit = (*cur_member_field_idx_).find(eid);
+        if (fit == (*cur_member_field_idx_).end()) return kInvalidValue;
+        TypeId base_ty = (*cur_expr_types_)[e.lhs];
         ValueId base = lower_expr(e.lhs);
         if (types_.info(base_ty).kind == TypeKind::Class) {
           ValueId fp = fn_->new_value(ty);
@@ -2157,6 +2191,12 @@ class IrLowerer {
   const SemaResult &sema_;
   const StringInterner &interner_;
   const TypeRegistry &types_;
+  const std::vector<TypeId> *cur_expr_types_ = nullptr;
+  const std::vector<TypeId> *cur_stmt_var_types_ = nullptr;
+  const std::unordered_map<ExprId, ResolvedCall> *cur_calls_ = nullptr;
+  const std::unordered_map<ExprId, uint32_t> *cur_member_field_idx_ = nullptr;
+  const std::unordered_map<ExprId, uint32_t> *cur_enum_variant_tag_ = nullptr;
+  const std::unordered_map<StmtId, std::vector<uint32_t>> *cur_switch_case_tags_ = nullptr;
   IrFunction *fn_ = nullptr;
   BlockId cur_bb_ = 0;
   LocalSlot self_slot_;
