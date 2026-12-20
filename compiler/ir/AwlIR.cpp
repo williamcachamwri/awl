@@ -82,6 +82,27 @@ const char *op_name(IrOp op) {
   return "unknown";
 }
 
+std::string objc_type_enc(const TypeRegistry &types, TypeId tid) {
+  switch (types.info(tid).kind) {
+    case TypeKind::Void: return "v";
+    case TypeKind::Bool: return "B";
+    case TypeKind::Int8: return "c";
+    case TypeKind::UInt8: return "C";
+    case TypeKind::Int16: return "s";
+    case TypeKind::UInt16: return "S";
+    case TypeKind::Int32: return "i";
+    case TypeKind::UInt32: return "I";
+    case TypeKind::Int64: return "q";
+    case TypeKind::UInt64: return "Q";
+    case TypeKind::Float32: return "f";
+    case TypeKind::Float64: return "d";
+    case TypeKind::Class:
+    case TypeKind::ObjCId: return "@";
+    case TypeKind::RawPtr: return "^v";
+    default: return "q";
+  }
+}
+
 class IrLowerer {
  public:
   IrLowerer(const ModuleAst &mod, const SemaResult &sema,
@@ -131,6 +152,46 @@ class IrLowerer {
             out.functions.push_back(std::move(decl_deinit));
           } else {
             out.functions.push_back(synthesize_class_deinit(ctid, d.span));
+            if (has_flag(d.flags, DeclFlags::ObjC)) {
+              ObjcExportedClass oc;
+              oc.name = std::string(interner_.str(d.name));
+              oc.superclass = "NSObject";
+              if (!d.supertypes.empty()) {
+                const TypeRef &st = mod_.types[d.supertypes[0]];
+                if (st.kind == TypeRefKind::Named && st.name != kInvalidSymbolId) {
+                  oc.superclass = std::string(interner_.str(st.name));
+                }
+              }
+              for (DeclId mem_id : d.members) {
+                const Decl &mem = mod_.decls[mem_id];
+                if (mem.kind != DeclKind::Func ||
+                    has_flag(mem.flags, DeclFlags::Init) ||
+                    has_flag(mem.flags, DeclFlags::Deinit)) {
+                  continue;
+                }
+                const FuncSig &msig = sema_.func_sigs.at(mem_id);
+                ObjcExportedMethod om;
+                om.impl_link_name = msig.link_name;
+                om.param_types = msig.param_types;
+                om.return_type = msig.return_type;
+                if (msig.param_types.empty()) {
+                  om.selector = std::string(interner_.str(mem.name));
+                } else {
+                  om.selector = std::string(interner_.str(mem.name)) + ":";
+                  for (size_t pi = 1; pi < msig.param_labels.size(); ++pi) {
+                    std::string_view lbl = interner_.str(msig.param_labels[pi]);
+                    if (lbl != "_") om.selector += std::string(lbl);
+                    om.selector += ":";
+                  }
+                }
+                om.type_encoding = objc_type_enc(types_, msig.return_type) + "@:";
+                for (TypeId pt : msig.param_types) {
+                  om.type_encoding += objc_type_enc(types_, pt);
+                }
+                oc.methods.push_back(std::move(om));
+              }
+              out.objc_classes.push_back(std::move(oc));
+            }
           }
         }
       } else if (d.kind == DeclKind::Enum) {

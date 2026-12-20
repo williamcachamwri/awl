@@ -52,6 +52,9 @@ class LlvmEmitter {
         if (!emit_function(fn)) return false;
       }
     }
+    if (!ir_.objc_classes.empty()) {
+      emit_objc_class_metadata();
+    }
     return true;
   }
 
@@ -249,6 +252,198 @@ class LlvmEmitter {
         emit_c_main_wrapper(lf, fn.return_type);
       }
     }
+  }
+
+  void emit_objc_class_metadata() {
+    llvm::Type *i32_ty = llvm::Type::getInt32Ty(ctx_);
+    llvm::Type *ptr_ty = llvm::PointerType::getUnqual(ctx_);
+    llvm::Constant *null_ptr =
+        llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptr_ty));
+
+    // Apple ARM64 Non-Fragile ABI v2 structs (verified against Clang 21.0.0)
+    llvm::StructType *class_t = llvm::StructType::create(
+        ctx_, {ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty}, "struct._class_t");
+    llvm::StructType *class_ro_t = llvm::StructType::create(
+        ctx_,
+        {i32_ty, i32_ty, i32_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty},
+        "struct._class_ro_t");
+    llvm::StructType *objc_method_t = llvm::StructType::create(
+        ctx_, {ptr_ty, ptr_ty, ptr_ty}, "struct._objc_method");
+
+    auto *empty_cache = new llvm::GlobalVariable(
+        mod_, ptr_ty, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+        "_objc_empty_cache");
+
+    std::unordered_map<std::string, llvm::GlobalVariable *> ext_classes;
+    std::unordered_map<std::string, llvm::GlobalVariable *> ext_metaclasses;
+    auto get_super_class = [&](const std::string &sname) -> llvm::GlobalVariable * {
+      auto it = ext_classes.find(sname);
+      if (it != ext_classes.end()) return it->second;
+      auto *gv = new llvm::GlobalVariable(
+          mod_, class_t, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+          "OBJC_CLASS_$_" + sname);
+      ext_classes[sname] = gv;
+      return gv;
+    };
+    auto get_super_meta = [&](const std::string &sname) -> llvm::GlobalVariable * {
+      auto it = ext_metaclasses.find(sname);
+      if (it != ext_metaclasses.end()) return it->second;
+      auto *gv = new llvm::GlobalVariable(
+          mod_, class_t, false, llvm::GlobalValue::ExternalLinkage, nullptr,
+          "OBJC_METACLASS_$_" + sname);
+      ext_metaclasses[sname] = gv;
+      return gv;
+    };
+
+    auto make_objc_cstr = [&](const std::string &text, const char *sec,
+                              const std::string &gvname,
+                              std::vector<llvm::Constant *> &used) {
+      llvm::Constant *arr = llvm::ConstantDataArray::getString(ctx_, text, true);
+      auto *gv = new llvm::GlobalVariable(
+          mod_, arr->getType(), true, llvm::GlobalValue::PrivateLinkage, arr, gvname);
+      gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+      gv->setSection(sec);
+      gv->setAlignment(llvm::Align(1));
+      used.push_back(gv);
+      return gv;
+    };
+
+    std::vector<llvm::Constant *> used_globals;
+    std::vector<llvm::Constant *> class_ptrs;
+
+    for (const ObjcExportedClass &oc : ir_.objc_classes) {
+      llvm::GlobalVariable *cname_gv = make_objc_cstr(
+          oc.name, "__TEXT,__objc_classname,cstring_literals",
+          "OBJC_CLASS_NAME_" + oc.name, used_globals);
+
+      // Build IMP thunks `(id self, SEL _cmd, args...) -> ret` calling Awl methods.
+      std::vector<llvm::Constant *> method_entries;
+      for (const ObjcExportedMethod &m : oc.methods) {
+        llvm::Function *awl_impl = funcs_.at(m.impl_link_name);
+        std::vector<llvm::Type *> imp_ptypes;
+        imp_ptypes.push_back(ptr_ty);  // self
+        imp_ptypes.push_back(ptr_ty);  // _cmd
+        for (TypeId pt : m.param_types) imp_ptypes.push_back(lower_type(pt));
+        llvm::Type *rty = lower_type(m.return_type);
+        llvm::FunctionType *imp_fty = llvm::FunctionType::get(rty, imp_ptypes, false);
+        llvm::Function *imp_fn = llvm::Function::Create(
+            imp_fty, llvm::GlobalValue::InternalLinkage,
+            "\01-[" + oc.name + " " + m.selector + "]", mod_);
+        if (m.return_type == types_.bool_ty()) {
+          imp_fn->addRetAttr(llvm::Attribute::ZExt);
+        }
+        llvm::BasicBlock *bb = llvm::BasicBlock::Create(ctx_, "entry", imp_fn);
+        builder_.SetInsertPoint(bb);
+        std::vector<llvm::Value *> call_args;
+        call_args.push_back(imp_fn->getArg(0));  // self
+        for (unsigned ai = 2; ai < imp_fn->arg_size(); ++ai) {
+          call_args.push_back(imp_fn->getArg(ai));
+        }
+        llvm::Value *rv = builder_.CreateCall(awl_impl, call_args);
+        if (m.return_type == types_.void_ty()) builder_.CreateRetVoid();
+        else builder_.CreateRet(rv);
+
+        llvm::GlobalVariable *sel_gv = make_objc_cstr(
+            m.selector, "__TEXT,__objc_methname,cstring_literals",
+            "OBJC_METH_VAR_NAME_" + oc.name + "_" + m.selector, used_globals);
+        llvm::GlobalVariable *type_gv = make_objc_cstr(
+            m.type_encoding, "__TEXT,__objc_methtype,cstring_literals",
+            "OBJC_METH_VAR_TYPE_" + oc.name + "_" + m.selector, used_globals);
+        method_entries.push_back(
+            llvm::ConstantStruct::get(objc_method_t, {sel_gv, type_gv, imp_fn}));
+      }
+
+      llvm::Constant *methods_ptr = null_ptr;
+      if (!method_entries.empty()) {
+        llvm::ArrayType *marr_ty =
+            llvm::ArrayType::get(objc_method_t, method_entries.size());
+        llvm::StructType *mlist_ty =
+            llvm::StructType::get(ctx_, {i32_ty, i32_ty, marr_ty});
+        llvm::Constant *mlist_init = llvm::ConstantStruct::get(
+            mlist_ty,
+            {llvm::ConstantInt::get(i32_ty, 24),
+             llvm::ConstantInt::get(i32_ty, static_cast<uint32_t>(method_entries.size())),
+             llvm::ConstantArray::get(marr_ty, method_entries)});
+        auto *mlist_gv = new llvm::GlobalVariable(
+            mod_, mlist_ty, false, llvm::GlobalValue::InternalLinkage, mlist_init,
+            "_OBJC_$_INSTANCE_METHODS_" + oc.name);
+        mlist_gv->setSection("__DATA, __objc_const");
+        mlist_gv->setAlignment(llvm::Align(8));
+        used_globals.push_back(mlist_gv);
+        methods_ptr = mlist_gv;
+      }
+
+      // Metaclass RO (RO_META | RO_IS_ARC = 129, start=40, size=40)
+      llvm::Constant *meta_ro_init = llvm::ConstantStruct::get(
+          class_ro_t,
+          {llvm::ConstantInt::get(i32_ty, 129), llvm::ConstantInt::get(i32_ty, 40),
+           llvm::ConstantInt::get(i32_ty, 40), null_ptr, cname_gv, null_ptr,
+           null_ptr, null_ptr, null_ptr, null_ptr});
+      auto *meta_ro = new llvm::GlobalVariable(
+          mod_, class_ro_t, false, llvm::GlobalValue::InternalLinkage, meta_ro_init,
+          "_OBJC_METACLASS_RO_$_" + oc.name);
+      meta_ro->setSection("__DATA, __objc_const");
+      meta_ro->setAlignment(llvm::Align(8));
+
+      llvm::GlobalVariable *root_meta = get_super_meta("NSObject");
+      llvm::GlobalVariable *super_meta = get_super_meta(oc.superclass);
+      llvm::Constant *meta_init = llvm::ConstantStruct::get(
+          class_t, {root_meta, super_meta, empty_cache, null_ptr, meta_ro});
+      auto *meta_gv = new llvm::GlobalVariable(
+          mod_, class_t, false, llvm::GlobalValue::ExternalLinkage, meta_init,
+          "OBJC_METACLASS_$_" + oc.name);
+      meta_gv->setSection("__DATA, __objc_data");
+      meta_gv->setAlignment(llvm::Align(8));
+
+      // Class RO (RO_IS_ARC = 128, start=8, size=8)
+      llvm::Constant *cls_ro_init = llvm::ConstantStruct::get(
+          class_ro_t,
+          {llvm::ConstantInt::get(i32_ty, 128), llvm::ConstantInt::get(i32_ty, 8),
+           llvm::ConstantInt::get(i32_ty, 8), null_ptr, cname_gv, methods_ptr,
+           null_ptr, null_ptr, null_ptr, null_ptr});
+      auto *cls_ro = new llvm::GlobalVariable(
+          mod_, class_ro_t, false, llvm::GlobalValue::InternalLinkage, cls_ro_init,
+          "_OBJC_CLASS_RO_$_" + oc.name);
+      cls_ro->setSection("__DATA, __objc_const");
+      cls_ro->setAlignment(llvm::Align(8));
+
+      llvm::GlobalVariable *super_cls = get_super_class(oc.superclass);
+      llvm::Constant *cls_init = llvm::ConstantStruct::get(
+          class_t, {meta_gv, super_cls, empty_cache, null_ptr, cls_ro});
+      auto *cls_gv = new llvm::GlobalVariable(
+          mod_, class_t, false, llvm::GlobalValue::ExternalLinkage, cls_init,
+          "OBJC_CLASS_$_" + oc.name);
+      cls_gv->setSection("__DATA, __objc_data");
+      cls_gv->setAlignment(llvm::Align(8));
+      class_ptrs.push_back(cls_gv);
+    }
+
+    // __DATA,__objc_classlist
+    llvm::ArrayType *clist_ty = llvm::ArrayType::get(ptr_ty, class_ptrs.size());
+    auto *clist_gv = new llvm::GlobalVariable(
+        mod_, clist_ty, false, llvm::GlobalValue::PrivateLinkage,
+        llvm::ConstantArray::get(clist_ty, class_ptrs), "OBJC_LABEL_CLASS_$");
+    clist_gv->setSection("__DATA,__objc_classlist,regular,no_dead_strip");
+    clist_gv->setAlignment(llvm::Align(8));
+    used_globals.push_back(clist_gv);
+
+    // __DATA,__objc_imageinfo (version = 0, flags = 64 [ClassProperties])
+    llvm::StructType *img_ty = llvm::StructType::get(ctx_, {i32_ty, i32_ty});
+    auto *img_gv = new llvm::GlobalVariable(
+        mod_, img_ty, true, llvm::GlobalValue::PrivateLinkage,
+        llvm::ConstantStruct::get(img_ty, {llvm::ConstantInt::get(i32_ty, 0),
+                                           llvm::ConstantInt::get(i32_ty, 64)}),
+        "L_OBJC_IMAGE_INFO");
+    img_gv->setSection("__DATA,__objc_imageinfo,regular,no_dead_strip");
+    img_gv->setAlignment(llvm::Align(4));
+    used_globals.push_back(img_gv);
+
+    // Prevent Mach-O dead stripping of Objective-C runtime metadata
+    llvm::ArrayType *used_ty = llvm::ArrayType::get(ptr_ty, used_globals.size());
+    auto *used_gv = new llvm::GlobalVariable(
+        mod_, used_ty, false, llvm::GlobalValue::AppendingLinkage,
+        llvm::ConstantArray::get(used_ty, used_globals), "llvm.compiler.used");
+    used_gv->setSection("llvm.metadata");
   }
 
   void emit_c_main_wrapper(llvm::Function *user_main, TypeId ret_ty) {

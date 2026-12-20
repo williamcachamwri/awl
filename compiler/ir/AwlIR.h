@@ -193,12 +193,27 @@ struct IrFunction {
   }
 };
 
+struct ObjcExportedMethod {
+  std::string selector;
+  std::string type_encoding;
+  std::string impl_link_name;
+  std::vector<TypeId> param_types;
+  TypeId return_type = kInvalidTypeId;
+};
+
+struct ObjcExportedClass {
+  std::string name;
+  std::string superclass;
+  std::vector<ObjcExportedMethod> methods;
+};
+
 struct IrModule {
   std::vector<std::string> string_literals;
   std::vector<IrFunction> functions;
   std::vector<TypeId> struct_types;
   std::vector<TypeId> class_types;
   std::vector<TypeId> enum_types;
+  std::vector<ObjcExportedClass> objc_classes;
 };
 
 IrModule lower_to_ir(const ModuleAst &mod, const SemaResult &sema,

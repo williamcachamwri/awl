@@ -44,6 +44,20 @@ int main(void) {
     int64_t msg_val = fn(inst, sel, 200);
     assert(msg_val == 250);
     [inst release];
+
+    // 4. Statically exported @objc class emitted by awlc into __DATA,__objc_classlist
+    Class staticCls = NSClassFromString(@"AwlStaticBridge");
+    assert(staticCls != Nil);
+    id staticInst = [[staticCls alloc] init];
+    assert(staticInst != nil);
+    assert([staticInst isKindOfClass:[NSObject class]]);
+    assert([staticInst respondsToSelector:@selector(tripleValue:)]);
+    assert([staticInst respondsToSelector:@selector(addPair:b:)]);
+    auto fn1 = reinterpret_cast<int64_t (*)(id, SEL, int64_t)>(objc_msgSend);
+    auto fn2 = reinterpret_cast<int64_t (*)(id, SEL, int64_t, int64_t)>(objc_msgSend);
+    assert(fn1(staticInst, @selector(tripleValue:), 14) == 42);
+    assert(fn2(staticInst, @selector(addPair:b:), 19, 23) == 42);
+    [staticInst release];
   }
   puts("PASS bidirectional Objective-C <-> Awl ARM64 ABI tests");
   return 0;
