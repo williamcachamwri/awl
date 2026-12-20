@@ -52,11 +52,15 @@ Probed with live compile-and-run checks against Apple Clang 21.0.0:
 
 ## LLVM Toolchain Status
 
-- Initial state: no `llvm-config`, `clang-format`, or `clang-tidy` installed.
-- Action in progress: installing Homebrew `llvm` 23.1.7 (`Apache-2.0 WITH
-  LLVM-exception`, precompiled `arm64_golden_gate` bottle) for `libLLVM`,
-  `libclang`, `clang-format`, `clang-tidy`, `FileCheck`, and `libFuzzer`.
-- Recorded version and exact paths will be updated once installation completes.
+- Installed via Homebrew bottle: LLVM `23.1.7` (`/opt/homebrew/opt/llvm`,
+  `/opt/homebrew/Cellar/llvm/23.1.7_1`), license `Apache-2.0 WITH LLVM-exception`.
+- Shared library: `/opt/homebrew/opt/llvm/lib/libLLVM.dylib` (`libLLVM.23.1.dylib`),
+  targets include `AArch64` and `X86`.
+- Clang C API: `/opt/homebrew/opt/llvm/lib/libclang.dylib` (41 MB).
+- Companion tools verified present: `FileCheck`, `clang-format`, `clang-tidy`.
+- Fuzzing verified live: `/opt/homebrew/opt/llvm/bin/clang++ -fsanitize=fuzzer,address`
+  compiles and executes cleanly against `MacOSX27.0.sdk`.
+- Remaining disk space after install: 34 GiB free on `/System/Volumes/Data`.
 
 ## Repository State
 
