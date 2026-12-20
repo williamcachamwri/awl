@@ -1,0 +1,41 @@
+// Reference native macOS AppKit + Foundation application compiled by awlc.
+extern func awl_objc_autorelease_push() -> RawPointer;
+extern func awl_objc_autorelease_pop(pool: RawPointer);
+extern func awl_objc_nsstring_utf8(utf8: RawPointer) -> RawPointer;
+extern func awl_objc_nsstring_length(nsstr: RawPointer) -> Int64;
+extern func awl_objc_release(obj: RawPointer);
+extern func awl_appkit_probe_window(title_utf8: RawPointer, width: Float64, height: Float64) -> Float64;
+
+verified func validateWindowWidth(w: UInt32) -> UInt32
+  requires w >= 320
+  requires w <= 3840
+  ensures result == w
+{
+  return w
+}
+
+func main() -> Int32 {
+  let targetW = validateWindowWidth(w: 800)
+  let widthF = Float64(targetW)
+  let heightF: Float64 = 600.0
+  var actualW: Float64 = 0.0
+  var titleLen: Int64 = 0
+
+  unsafe {
+    let pool = awl_objc_autorelease_push()
+    let title = awl_objc_nsstring_utf8(utf8: cstr("Awl Native AppKit Window"))
+    titleLen = awl_objc_nsstring_length(nsstr: title)
+    actualW = awl_appkit_probe_window(title_utf8: cstr("Awl Native AppKit Window"),
+                                      width: widthF, height: heightF)
+    awl_objc_release(obj: title)
+    awl_objc_autorelease_pop(pool: pool)
+  }
+
+  printInt(titleLen)
+  printFloat(actualW)
+  if titleLen == 24 && actualW >= 799.0 && actualW <= 801.0 {
+    printStr("PASS Awl native AppKit window probe")
+    return 0
+  }
+  return 1
+}

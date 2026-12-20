@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+AWLC="$1"
+RT="$2"
+OBJC_RT="$3"
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SDK="$(xcrun --sdk macosx --show-sdk-path)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+# 1. Bidirectional C <-> Awl ARM64 ABI
+"$AWLC" -O2 --emit-object "$REPO_ROOT/tests/abi/awl_abi_exports.awl" -o "$TMP/awl_abi_exports.o"
+clang -std=c17 -arch arm64 -isysroot "$SDK" \
+  "$REPO_ROOT/tests/abi/c_abi_host.c" "$TMP/awl_abi_exports.o" "$RT" \
+  -o "$TMP/c_abi_test"
+"$TMP/c_abi_test"
+
+# 2. Bidirectional Objective-C <-> Awl ARM64 ABI
+"$AWLC" -O2 --emit-object "$REPO_ROOT/tests/abi/awl_objc_exports.awl" -o "$TMP/awl_objc_exports.o"
+clang++ -std=c++20 -fno-objc-arc -arch arm64 -isysroot "$SDK" -I"$REPO_ROOT/runtime" \
+  "$REPO_ROOT/tests/abi/objc_abi_host.mm" "$TMP/awl_objc_exports.o" "$RT" "$OBJC_RT" \
+  -lobjc -framework Foundation -framework AppKit \
+  -o "$TMP/objc_abi_test"
+"$TMP/objc_abi_test"
+
+# 3. Real native AppKit macOS executable compiled from .awl
+"$AWLC" -O2 --objc -framework AppKit "$REPO_ROOT/examples/appkit-window/main.awl" -o "$TMP/appkit_window"
+otool -L "$TMP/appkit_window" | grep -q "AppKit.framework"
+otool -L "$TMP/appkit_window" | grep -q "libobjc.A.dylib"
+if otool -L "$TMP/appkit_window" | grep -qi "swift"; then
+  echo "ERROR: Awl AppKit binary unexpectedly links Swift runtime" >&2
+  exit 1
+fi
+"$TMP/appkit_window"

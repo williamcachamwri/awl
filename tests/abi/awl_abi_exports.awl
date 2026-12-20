@@ -1,0 +1,37 @@
+// Awl side of bidirectional C ABI test (ARM64 Darwin AAPCS64).
+extern func c_host_mul(a: Int64, b: Int64) -> Int64;
+
+struct Vec2 {
+  var x: Float64
+  var y: Float64
+}
+
+@export("awl_add_i64")
+func addI64(a: Int64, b: Int64) -> Int64 {
+  return a + b
+}
+
+@export("awl_call_c_and_add")
+func callCAndAdd(a: Int64, b: Int64, c: Int64) -> Int64 {
+  var prod: Int64 = 0
+  unsafe {
+    prod = c_host_mul(a: a, b: b)
+  }
+  return prod + c
+}
+
+@export("awl_vec2_dot")
+func vec2Dot(a: Vec2, b: Vec2) -> Float64 {
+  return a.x * b.x + a.y * b.y
+}
+
+@export("awl_vec2_scale_inout")
+func vec2ScaleInout(v: inout Vec2, s: Float64) {
+  v.x *= s
+  v.y *= s
+}
+
+@export("awl_is_positive")
+func isPositive(x: Int32) -> Bool {
+  return x > 0
+}

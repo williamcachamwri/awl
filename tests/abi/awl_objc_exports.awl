@@ -1,0 +1,55 @@
+// Bidirectional Objective-C <-> Awl ABI and AppKit/Foundation interop test.
+extern func awl_objc_get_class(name: RawPointer) -> RawPointer;
+extern func awl_objc_sel(name: RawPointer) -> RawPointer;
+extern func awl_objc_autorelease_push() -> RawPointer;
+extern func awl_objc_autorelease_pop(pool: RawPointer);
+extern func awl_objc_release(obj: RawPointer);
+extern func awl_objc_msg0(obj: RawPointer, sel: RawPointer) -> RawPointer;
+extern func awl_objc_msg1_ptr(obj: RawPointer, sel: RawPointer, arg0: RawPointer) -> RawPointer;
+extern func awl_objc_msg0_i64(obj: RawPointer, sel: RawPointer) -> Int64;
+extern func awl_objc_nsstring_utf8(utf8: RawPointer) -> RawPointer;
+extern func awl_objc_nsstring_length(nsstr: RawPointer) -> Int64;
+
+@export("awl_objc_compute_score")
+verified func computeScore(base: UInt32, bonus: UInt32) -> UInt32
+  requires base <= 10000
+  requires bonus <= 10000
+  ensures result <= 20000
+{
+  return base + bonus
+}
+
+@export("awl_run_objc_interop_checks")
+func runObjCInteropChecks() -> Int64 {
+  var total: Int64 = 0
+  unsafe {
+    let pool = awl_objc_autorelease_push()
+
+    // 1. Construct real NSString and call -[NSString length] via objc_msgSend
+    let ns = awl_objc_nsstring_utf8(utf8: cstr("Awl Native Cocoa"))
+    let sel_len = awl_objc_sel(name: cstr("length"))
+    let len_via_msg = awl_objc_msg0_i64(obj: ns, sel: sel_len)
+    let len_direct = awl_objc_nsstring_length(nsstr: ns)
+    if len_via_msg == 16 && len_direct == 16 {
+      total += 16
+    }
+
+    // 2. Construct NSMutableArray via objc_msgSend, add NSString, check count
+    let arr_cls = awl_objc_get_class(name: cstr("NSMutableArray"))
+    let sel_array = awl_objc_sel(name: cstr("array"))
+    let sel_add = awl_objc_sel(name: cstr("addObject:"))
+    let sel_count = awl_objc_sel(name: cstr("count"))
+
+    let arr = awl_objc_msg0(obj: arr_cls, sel: sel_array)
+    awl_objc_msg1_ptr(obj: arr, sel: sel_add, arg0: ns)
+    awl_objc_msg1_ptr(obj: arr, sel: sel_add, arg0: ns)
+    let cnt = awl_objc_msg0_i64(obj: arr, sel: sel_count)
+    if cnt == 2 {
+      total += 2
+    }
+
+    awl_objc_release(obj: ns)
+    awl_objc_autorelease_pop(pool: pool)
+  }
+  return total
+}

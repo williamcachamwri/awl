@@ -52,4 +52,12 @@ if(AWL_ENABLE_LLVM AND APPLE)
     PRIVATE awl_interop awl_compiler_flags
   )
   add_test(NAME awl_sdk_importer_test COMMAND awl_sdk_importer_test)
+
+  add_test(
+    NAME awl_abi_and_appkit_integration
+    COMMAND "${CMAKE_SOURCE_DIR}/scripts/run-abi-tests"
+            "$<TARGET_FILE:awlc>"
+            "$<TARGET_FILE:awl_runtime>"
+            "$<TARGET_FILE:awl_objc_runtime>"
+  )
 endif()
