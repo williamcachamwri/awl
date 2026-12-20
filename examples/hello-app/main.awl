@@ -1,0 +1,48 @@
+// Simple native macOS AppKit application written in Awl.
+// Build .app bundle:
+//   awl bundle examples/hello-app/main.awl --name AwlHello --id org.awl-lang.AwlHello -o build/AwlHello.app
+import Foundation
+import AppKit
+
+extern func awl_appkit_run_counter_window(
+  title_utf8: RawPointer,
+  heading_utf8: RawPointer,
+  button_utf8: RawPointer,
+  controller_class: RawPointer,
+  selector_utf8: RawPointer,
+  initial_value: Int64
+) -> Int32
+
+verified func safe_increment(current: Int64) -> Int64
+  requires current >= 0
+  requires current < 1000000
+  ensures result == current + 1
+{
+  return current + 1
+}
+
+@objc
+class AwlHelloController: NSObject {
+  func nextCount(current: Int64) -> Int64 {
+    if current >= 0 && current < 1000000 {
+      return safe_increment(current: current)
+    }
+    return 0
+  }
+}
+
+@MainActor
+func main() -> Int32 {
+  var rc: Int32 = 0
+  unsafe {
+    rc = awl_appkit_run_counter_window(
+      title_utf8: cstr("Awl Hello"),
+      heading_utf8: cstr("Hello from Awl!"),
+      button_utf8: cstr("Click +1"),
+      controller_class: cstr("AwlHelloController"),
+      selector_utf8: cstr("nextCount:"),
+      initial_value: 0
+    )
+  }
+  return rc
+}

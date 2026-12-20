@@ -171,4 +171,11 @@ plutil -lint "$TMP/AwlCounter.app/Contents/Info.plist" >/dev/null
 codesign --verify --strict "$TMP/AwlCounter.app"
 "$AWL_ABI" --inspect "$TMP/AwlCounter.app/Contents/MacOS/AwlCounter" | grep -q "Swift runtime linkage: NONE (OK)"
 "$TMP/AwlCounter.app/Contents/MacOS/AwlCounter" | grep -q "PASS Awl native AppKit Counter app"
-echo "PASS native macOS Metal, Core Animation, and AppKit Counter reference apps"
+
+"$AWL" bundle "$REPO_ROOT/examples/hello-app/main.awl" \
+  --name AwlHello --id org.awl-lang.AwlHello -o "$TMP/AwlHello.app"
+plutil -lint "$TMP/AwlHello.app/Contents/Info.plist" >/dev/null
+codesign --verify --strict "$TMP/AwlHello.app"
+"$AWL_ABI" --inspect "$TMP/AwlHello.app/Contents/MacOS/AwlHello" | grep -q "Swift runtime linkage: NONE (OK)"
+AWL_APP_SMOKE_TEST=1 "$TMP/AwlHello.app/Contents/MacOS/AwlHello" | grep -q "SMOKE_OK count=1 label=Count: 1"
+echo "PASS native macOS Metal, Core Animation, AppKit Counter, and AwlHello apps"

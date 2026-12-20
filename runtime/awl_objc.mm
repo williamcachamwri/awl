@@ -153,3 +153,141 @@ double awl_appkit_probe_window(const char *title_utf8, double width, double heig
 }
 
 }  // extern "C"
+
+@interface AwlAppWindowDelegate : NSObject <NSApplicationDelegate> {
+ @public
+  id controller_;
+  SEL action_sel_;
+  int64_t value_;
+  NSTextField *count_label_;
+}
+- (void)onButtonPressed:(id)sender;
+@end
+
+@implementation AwlAppWindowDelegate
+
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
+  (void)sender;
+  return YES;
+}
+
+- (void)onButtonPressed:(id)sender {
+  (void)sender;
+  if (controller_ && action_sel_) {
+    auto fn = reinterpret_cast<int64_t (*)(id, SEL, int64_t)>(objc_msgSend);
+    value_ = fn(controller_, action_sel_, value_);
+  } else {
+    value_ += 1;
+  }
+  if (count_label_) {
+    [count_label_ setStringValue:[NSString stringWithFormat:@"Count: %lld", value_]];
+  }
+}
+
+@end
+
+extern "C" {
+
+int32_t awl_appkit_run_counter_window(const char *title_utf8,
+                                      const char *heading_utf8,
+                                      const char *button_utf8,
+                                      const char *controller_class,
+                                      const char *selector_utf8,
+                                      int64_t initial_value) {
+  @autoreleasepool {
+    NSApplication *app = [NSApplication sharedApplication];
+    [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+
+    // Standard Cmd+Q application menu so the app behaves like a native Mac app.
+    NSMenu *menubar = [[[NSMenu alloc] init] autorelease];
+    NSMenuItem *app_menu_item = [[[NSMenuItem alloc] init] autorelease];
+    [menubar addItem:app_menu_item];
+    [app setMainMenu:menubar];
+    NSMenu *app_menu = [[[NSMenu alloc] init] autorelease];
+    NSString *quit_title =
+        [NSString stringWithFormat:@"Quit %s", title_utf8 ? title_utf8 : "AwlApp"];
+    NSMenuItem *quit_item =
+        [[[NSMenuItem alloc] initWithTitle:quit_title
+                                    action:@selector(terminate:)
+                             keyEquivalent:@"q"] autorelease];
+    [app_menu addItem:quit_item];
+    [app_menu_item setSubmenu:app_menu];
+
+    Class ctrl_cls = controller_class ? objc_getClass(controller_class) : Nil;
+    id ctrl = ctrl_cls ? [[[ctrl_cls alloc] init] autorelease] : nil;
+
+    AwlAppWindowDelegate *delegate = [[[AwlAppWindowDelegate alloc] init] autorelease];
+    delegate->controller_ = ctrl;
+    delegate->action_sel_ = selector_utf8 ? sel_registerName(selector_utf8) : nullptr;
+    delegate->value_ = initial_value;
+    [app setDelegate:delegate];
+
+    NSRect frame = NSMakeRect(0.0, 0.0, 420.0, 220.0);
+    NSWindowStyleMask style = NSWindowStyleMaskTitled |
+                              NSWindowStyleMaskClosable |
+                              NSWindowStyleMaskMiniaturizable;
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
+                                                styleMask:style
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    [win setReleasedWhenClosed:NO];
+    [win setTitle:[NSString stringWithUTF8String:(title_utf8 ? title_utf8 : "Awl")]];
+    [win center];
+
+    NSView *content = [win contentView];
+
+    NSTextField *heading =
+        [[[NSTextField alloc] initWithFrame:NSMakeRect(24.0, 142.0, 372.0, 36.0)] autorelease];
+    [heading setStringValue:[NSString stringWithUTF8String:(heading_utf8 ? heading_utf8 : "Hello from Awl!")]];
+    [heading setBezeled:NO];
+    [heading setDrawsBackground:NO];
+    [heading setEditable:NO];
+    [heading setSelectable:NO];
+    [heading setAlignment:NSTextAlignmentCenter];
+    [heading setFont:[NSFont boldSystemFontOfSize:22.0]];
+    [content addSubview:heading];
+
+    NSTextField *count_lbl =
+        [[[NSTextField alloc] initWithFrame:NSMakeRect(24.0, 96.0, 372.0, 30.0)] autorelease];
+    [count_lbl setStringValue:[NSString stringWithFormat:@"Count: %lld", initial_value]];
+    [count_lbl setBezeled:NO];
+    [count_lbl setDrawsBackground:NO];
+    [count_lbl setEditable:NO];
+    [count_lbl setSelectable:NO];
+    [count_lbl setAlignment:NSTextAlignmentCenter];
+    [count_lbl setFont:[NSFont monospacedDigitSystemFontOfSize:18.0 weight:NSFontWeightMedium]];
+    [content addSubview:count_lbl];
+    delegate->count_label_ = count_lbl;
+
+    NSButton *btn =
+        [[[NSButton alloc] initWithFrame:NSMakeRect(130.0, 34.0, 160.0, 38.0)] autorelease];
+    [btn setTitle:[NSString stringWithUTF8String:(button_utf8 ? button_utf8 : "Increment (+1)")]];
+    [btn setBezelStyle:NSBezelStyleRounded];
+    [btn setTarget:delegate];
+    [btn setAction:@selector(onButtonPressed:)];
+    [content addSubview:btn];
+
+    const char *smoke = getenv("AWL_APP_SMOKE_TEST");
+    if (smoke && smoke[0] == '1') {
+      [btn performClick:nil];
+      int64_t final_v = delegate->value_;
+      fprintf(stdout, "SMOKE_OK count=%lld label=%s\n",
+              static_cast<long long>(final_v),
+              [[count_lbl stringValue] UTF8String]);
+      fflush(stdout);
+      [win close];
+      [app setDelegate:nil];
+      [win release];
+      return final_v == (initial_value + 1) ? 0 : 1;
+    }
+
+    [win makeKeyAndOrderFront:nil];
+    [app activateIgnoringOtherApps:YES];
+    [app run];
+    [app setDelegate:nil];
+    [win release];
+    return 0;
+  }
+}
+
+}  // extern "C"

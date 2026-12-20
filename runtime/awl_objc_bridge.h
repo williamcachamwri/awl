@@ -42,6 +42,17 @@ const char *awl_objc_nsstring_utf8_ptr(void *nsstr);
 // AppKit public APIs and returns its backing frame width or negative on failure).
 double awl_appkit_probe_window(const char *title_utf8, double width, double height);
 
+// Launches a real native macOS AppKit GUI window backed by an Awl @objc
+// controller class (`controller_class` implementing `-(int64_t)<sel_name>:(int64_t)`).
+// If environment variable AWL_APP_SMOKE_TEST=1 is set, performs one programmatic
+// click, prints the updated counter value, and exits cleanly with 0.
+int32_t awl_appkit_run_counter_window(const char *title_utf8,
+                                      const char *heading_utf8,
+                                      const char *button_utf8,
+                                      const char *controller_class,
+                                      const char *selector_utf8,
+                                      int64_t initial_value);
+
 #ifdef __cplusplus
 }
 #endif
