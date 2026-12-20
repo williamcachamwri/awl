@@ -1,0 +1,46 @@
+final class Node {
+  var value: Int64
+  var next: Node?
+
+  init(value: Int64, next: Node?) {
+    self.value = value
+    self.next = next
+  }
+}
+
+@inline(never)
+func sumOwned(_ head: Node?) -> Int64 {
+  var cur: Node? = head
+  var total: Int64 = 0
+  while let node = cur {
+    total = total &+ node.value
+    cur = node.next
+  }
+  return total
+}
+
+@inline(never)
+func readBorrowing(_ node: borrow Node) -> Int64 {
+  return node.value
+}
+
+func main() -> Int32 {
+  var head: Node? = nil
+  var i: Int64 = 1
+  while i <= 10000 {
+    head = Node(value: i, next: head)
+    i += 1
+  }
+
+  var sum: Int64 = 0
+  var k: Int64 = 0
+  while k < 500 {
+    sum = sum &+ sumOwned(head)
+    if let h = head {
+      sum = sum &+ readBorrowing(borrow h)
+    }
+    k += 1
+  }
+  assert sum != 0
+  return 0
+}

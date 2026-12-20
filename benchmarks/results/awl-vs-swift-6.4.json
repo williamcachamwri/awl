@@ -9,416 +9,536 @@
   "comparisons": {
     "empty_typecheck_startup": {
       "swift": {
-        "median_ms": 147.086,
-        "stdev_ms": 3.763,
-        "peak_rss_mb": 42.58,
+        "median_ms": 134.059,
+        "stdev_ms": 0.858,
+        "peak_rss_mb": 42.56,
         "samples_ms": [
-          147.086,
-          151.716,
-          147.309,
-          143.259,
-          142.247
+          134.463,
+          135.831,
+          133.729,
+          133.83,
+          134.059
         ]
       },
       "awl": {
-        "median_ms": 20.638,
-        "stdev_ms": 2.351,
-        "peak_rss_mb": 21.33,
+        "median_ms": 18.182,
+        "stdev_ms": 0.286,
+        "peak_rss_mb": 21.31,
         "samples_ms": [
-          18.626,
-          19.227,
-          21.083,
-          20.638,
-          24.649
+          18.609,
+          18.421,
+          18.182,
+          17.897,
+          18.045
         ]
       },
-      "compile_time_delta_pct": -86.0,
+      "compile_time_delta_pct": -86.4,
       "rss_delta_pct": -49.9
     },
     "01_minimal_debug": {
       "swift": {
         "compile": {
-          "median_ms": 246.893,
-          "stdev_ms": 5.758,
-          "peak_rss_mb": 77.19,
+          "median_ms": 245.207,
+          "stdev_ms": 41.25,
+          "peak_rss_mb": 77.22,
           "samples_ms": [
-            246.893,
-            250.64,
-            239.543,
-            255.118,
-            246.373
+            238.573,
+            332.431,
+            230.145,
+            260.499,
+            245.207
           ]
         },
         "runtime": {
-          "median_ms": 7.353,
-          "stdev_ms": 2.995,
+          "median_ms": 5.467,
+          "stdev_ms": 1.056,
           "peak_rss_mb": 1.91,
           "samples_ms": [
-            13.574,
-            5.907,
-            7.062,
-            8.665,
-            7.353
+            5.682,
+            5.138,
+            7.564,
+            5.467,
+            4.906
           ]
         },
         "binary_size_bytes": 52192
       },
       "awl": {
         "compile": {
-          "median_ms": 61.623,
-          "stdev_ms": 2.237,
-          "peak_rss_mb": 33.23,
+          "median_ms": 64.04,
+          "stdev_ms": 4.028,
+          "peak_rss_mb": 33.12,
           "samples_ms": [
-            65.656,
-            60.613,
-            61.623,
-            59.86,
-            62.109
+            64.097,
+            63.335,
+            64.04,
+            61.163,
+            71.763
           ]
         },
         "runtime": {
-          "median_ms": 8.681,
-          "stdev_ms": 1.007,
+          "median_ms": 5.257,
+          "stdev_ms": 0.487,
           "peak_rss_mb": 1.58,
           "samples_ms": [
-            9.653,
-            9.713,
-            8.681,
-            8.584,
-            7.239
+            5.257,
+            5.26,
+            5.09,
+            4.786,
+            6.099
           ]
         },
         "binary_size_bytes": 33688
       },
-      "compile_time_delta_pct": -75.0,
-      "compile_rss_delta_pct": -57.0,
-      "runtime_delta_pct": 18.1,
+      "compile_time_delta_pct": -73.9,
+      "compile_rss_delta_pct": -57.1,
+      "runtime_delta_pct": -3.8,
       "binary_size_delta_pct": -35.5
     },
     "01_minimal_release": {
       "swift": {
         "compile": {
-          "median_ms": 304.866,
-          "stdev_ms": 31.198,
-          "peak_rss_mb": 84.88,
+          "median_ms": 293.256,
+          "stdev_ms": 10.469,
+          "peak_rss_mb": 84.89,
           "samples_ms": [
-            315.862,
-            297.778,
-            292.082,
-            369.527,
-            304.866
+            289.472,
+            280.037,
+            297.71,
+            293.256,
+            308.451
           ]
         },
         "runtime": {
-          "median_ms": 8.244,
-          "stdev_ms": 1.24,
+          "median_ms": 8.456,
+          "stdev_ms": 1.78,
           "peak_rss_mb": 1.72,
           "samples_ms": [
-            9.151,
-            9.995,
-            8.244,
-            7.526,
-            6.895
+            11.526,
+            8.815,
+            8.456,
+            7.23,
+            7.125
           ]
         },
         "binary_size_bytes": 33896
       },
       "awl": {
         "compile": {
-          "median_ms": 62.877,
-          "stdev_ms": 0.9,
-          "peak_rss_mb": 36.78,
+          "median_ms": 74.572,
+          "stdev_ms": 7.569,
+          "peak_rss_mb": 36.77,
           "samples_ms": [
-            63.766,
-            62.945,
-            61.347,
-            62.25,
-            62.877
+            67.43,
+            83.757,
+            77.856,
+            74.572,
+            65.293
           ]
         },
         "runtime": {
-          "median_ms": 7.099,
-          "stdev_ms": 0.419,
+          "median_ms": 7.801,
+          "stdev_ms": 2.009,
           "peak_rss_mb": 1.58,
           "samples_ms": [
-            7.099,
-            7.098,
-            6.583,
-            7.758,
-            7.225
+            11.356,
+            8.633,
+            7.801,
+            7.461,
+            5.898
           ]
         },
         "binary_size_bytes": 16856
       },
-      "compile_time_delta_pct": -79.4,
+      "compile_time_delta_pct": -74.6,
       "compile_rss_delta_pct": -56.7,
-      "runtime_delta_pct": -13.9,
+      "runtime_delta_pct": -7.7,
       "binary_size_delta_pct": -50.3
     },
     "02_arith_loop_debug": {
       "swift": {
         "compile": {
-          "median_ms": 296.691,
-          "stdev_ms": 7.482,
-          "peak_rss_mb": 109.73,
+          "median_ms": 297.066,
+          "stdev_ms": 4.213,
+          "peak_rss_mb": 109.75,
           "samples_ms": [
-            296.691,
-            297.234,
-            309.87,
-            289.127,
-            296.571
+            301.61,
+            303.592,
+            297.066,
+            293.571,
+            295.444
           ]
         },
         "runtime": {
-          "median_ms": 27.074,
-          "stdev_ms": 0.679,
-          "peak_rss_mb": 5.36,
+          "median_ms": 26.457,
+          "stdev_ms": 0.528,
+          "peak_rss_mb": 5.39,
           "samples_ms": [
-            27.366,
-            27.074,
-            25.882,
-            26.286,
-            27.386
+            27.218,
+            26.949,
+            26.046,
+            26.052,
+            26.457
           ]
         },
         "binary_size_bytes": 35864
       },
       "awl": {
         "compile": {
-          "median_ms": 60.545,
-          "stdev_ms": 25.729,
-          "peak_rss_mb": 33.19,
+          "median_ms": 58.469,
+          "stdev_ms": 2.405,
+          "peak_rss_mb": 33.3,
           "samples_ms": [
-            118.044,
-            65.159,
-            59.25,
-            60.545,
-            58.302
+            59.007,
+            63.758,
+            58.469,
+            57.894,
+            58.436
           ]
         },
         "runtime": {
-          "median_ms": 22.123,
-          "stdev_ms": 0.517,
+          "median_ms": 22.078,
+          "stdev_ms": 1.632,
           "peak_rss_mb": 1.58,
           "samples_ms": [
-            23.165,
-            22.228,
-            22.123,
-            22.019,
-            21.846
+            25.229,
+            24.493,
+            21.909,
+            22.078,
+            21.792
           ]
         },
         "binary_size_bytes": 33800
       },
-      "compile_time_delta_pct": -79.6,
-      "compile_rss_delta_pct": -69.8,
-      "runtime_delta_pct": -18.3,
+      "compile_time_delta_pct": -80.3,
+      "compile_rss_delta_pct": -69.7,
+      "runtime_delta_pct": -16.6,
       "binary_size_delta_pct": -5.8
     },
     "02_arith_loop_release": {
       "swift": {
         "compile": {
-          "median_ms": 317.369,
-          "stdev_ms": 7.841,
-          "peak_rss_mb": 114.88,
+          "median_ms": 356.502,
+          "stdev_ms": 54.243,
+          "peak_rss_mb": 114.75,
           "samples_ms": [
-            315.052,
-            317.369,
-            321.854,
-            320.038,
-            302.026
+            456.713,
+            356.502,
+            339.922,
+            314.006,
+            357.479
           ]
         },
         "runtime": {
-          "median_ms": 13.887,
-          "stdev_ms": 0.473,
+          "median_ms": 13.282,
+          "stdev_ms": 0.758,
           "peak_rss_mb": 5.38,
           "samples_ms": [
-            13.887,
-            13.297,
-            13.22,
-            14.323,
-            13.998
+            14.524,
+            14.129,
+            12.828,
+            12.9,
+            13.282
           ]
         },
         "binary_size_bytes": 35000
       },
       "awl": {
         "compile": {
-          "median_ms": 74.583,
-          "stdev_ms": 5.285,
-          "peak_rss_mb": 41.23,
+          "median_ms": 65.34,
+          "stdev_ms": 0.962,
+          "peak_rss_mb": 41.39,
           "samples_ms": [
-            66.672,
-            68.056,
-            74.583,
-            77.957,
-            77.493
+            65.71,
+            65.019,
+            67.373,
+            65.34,
+            65.14
           ]
         },
         "runtime": {
-          "median_ms": 12.237,
-          "stdev_ms": 22.456,
+          "median_ms": 13.289,
+          "stdev_ms": 3.328,
           "peak_rss_mb": 1.58,
           "samples_ms": [
-            63.675,
-            21.044,
-            12.065,
-            11.611,
-            12.237
+            19.836,
+            15.174,
+            13.289,
+            11.91,
+            11.807
           ]
         },
         "binary_size_bytes": 33624
       },
-      "compile_time_delta_pct": -76.5,
-      "compile_rss_delta_pct": -64.1,
-      "runtime_delta_pct": -11.9,
+      "compile_time_delta_pct": -81.7,
+      "compile_rss_delta_pct": -63.9,
+      "runtime_delta_pct": 0.1,
       "binary_size_delta_pct": -3.9
+    },
+    "05_arc_objects_debug": {
+      "swift": {
+        "compile": {
+          "median_ms": 247.952,
+          "stdev_ms": 12.669,
+          "peak_rss_mb": 80.47,
+          "samples_ms": [
+            247.952,
+            272.288,
+            253.192,
+            244.028,
+            239.727
+          ]
+        },
+        "runtime": {
+          "median_ms": 99.255,
+          "stdev_ms": 0.692,
+          "peak_rss_mb": 2.28,
+          "samples_ms": [
+            99.255,
+            99.32,
+            98.461,
+            98.411,
+            100.079
+          ]
+        },
+        "binary_size_bytes": 54600
+      },
+      "awl": {
+        "compile": {
+          "median_ms": 61.598,
+          "stdev_ms": 1.992,
+          "peak_rss_mb": 33.2,
+          "samples_ms": [
+            63.825,
+            65.352,
+            61.598,
+            60.688,
+            61.123
+          ]
+        },
+        "runtime": {
+          "median_ms": 88.565,
+          "stdev_ms": 1.336,
+          "peak_rss_mb": 2.39,
+          "samples_ms": [
+            91.324,
+            88.565,
+            88.19,
+            88.054,
+            89.0
+          ]
+        },
+        "binary_size_bytes": 34504
+      },
+      "compile_time_delta_pct": -75.2,
+      "compile_rss_delta_pct": -58.7,
+      "runtime_delta_pct": -10.8,
+      "binary_size_delta_pct": -36.8
+    },
+    "05_arc_objects_release": {
+      "swift": {
+        "compile": {
+          "median_ms": 318.74,
+          "stdev_ms": 5.188,
+          "peak_rss_mb": 90.86,
+          "samples_ms": [
+            310.314,
+            318.74,
+            321.818,
+            323.716,
+            316.889
+          ]
+        },
+        "runtime": {
+          "median_ms": 57.49,
+          "stdev_ms": 2.046,
+          "peak_rss_mb": 2.05,
+          "samples_ms": [
+            60.662,
+            61.249,
+            57.282,
+            57.49,
+            56.99
+          ]
+        },
+        "binary_size_bytes": 52568
+      },
+      "awl": {
+        "compile": {
+          "median_ms": 67.804,
+          "stdev_ms": 5.211,
+          "peak_rss_mb": 40.48,
+          "samples_ms": [
+            64.558,
+            63.614,
+            76.809,
+            68.477,
+            67.804
+          ]
+        },
+        "runtime": {
+          "median_ms": 82.244,
+          "stdev_ms": 1.987,
+          "peak_rss_mb": 2.23,
+          "samples_ms": [
+            84.577,
+            84.024,
+            82.244,
+            80.944,
+            79.893
+          ]
+        },
+        "binary_size_bytes": 34360
+      },
+      "compile_time_delta_pct": -78.7,
+      "compile_rss_delta_pct": -55.4,
+      "runtime_delta_pct": 43.1,
+      "binary_size_delta_pct": -34.6
     },
     "07_appkit_minimal_debug": {
       "swift": {
         "compile": {
-          "median_ms": 402.117,
-          "stdev_ms": 14.791,
-          "peak_rss_mb": 184.48,
+          "median_ms": 417.794,
+          "stdev_ms": 43.149,
+          "peak_rss_mb": 184.69,
           "samples_ms": [
-            394.328,
-            429.348,
-            402.117,
-            408.974,
-            392.928
+            499.841,
+            417.794,
+            417.357,
+            485.579,
+            409.042
           ]
         },
         "runtime": {
-          "median_ms": 9.017,
-          "stdev_ms": 1.709,
-          "peak_rss_mb": 5.38,
+          "median_ms": 6.913,
+          "stdev_ms": 0.387,
+          "peak_rss_mb": 5.36,
           "samples_ms": [
-            11.888,
-            9.504,
-            9.017,
-            8.064,
-            7.457
+            7.343,
+            7.225,
+            6.786,
+            6.913,
+            6.363
           ]
         },
         "binary_size_bytes": 53080
       },
       "awl": {
         "compile": {
-          "median_ms": 120.904,
-          "stdev_ms": 1.984,
-          "peak_rss_mb": 94.47,
+          "median_ms": 129.371,
+          "stdev_ms": 1.103,
+          "peak_rss_mb": 94.66,
           "samples_ms": [
-            121.45,
-            120.638,
-            118.229,
-            123.779,
-            120.904
+            129.371,
+            127.924,
+            130.36,
+            130.366,
+            128.46
           ]
         },
         "runtime": {
-          "median_ms": 9.688,
-          "stdev_ms": 2.161,
+          "median_ms": 9.591,
+          "stdev_ms": 1.992,
           "peak_rss_mb": 6.33,
           "samples_ms": [
-            13.254,
-            11.785,
-            9.688,
-            8.518,
-            8.253
+            13.231,
+            11.076,
+            9.591,
+            9.103,
+            8.116
           ]
         },
         "binary_size_bytes": 50776
       },
-      "compile_time_delta_pct": -69.9,
-      "compile_rss_delta_pct": -48.8,
-      "runtime_delta_pct": 7.4,
+      "compile_time_delta_pct": -69.0,
+      "compile_rss_delta_pct": -48.7,
+      "runtime_delta_pct": 38.7,
       "binary_size_delta_pct": -4.3
     },
     "07_appkit_minimal_release": {
       "swift": {
         "compile": {
-          "median_ms": 423.132,
-          "stdev_ms": 14.656,
-          "peak_rss_mb": 182.94,
+          "median_ms": 428.931,
+          "stdev_ms": 18.123,
+          "peak_rss_mb": 183.42,
           "samples_ms": [
-            409.607,
-            443.62,
-            410.275,
-            432.833,
-            423.132
+            445.324,
+            428.931,
+            438.534,
+            412.094,
+            401.846
           ]
         },
         "runtime": {
-          "median_ms": 10.215,
-          "stdev_ms": 1.996,
+          "median_ms": 7.006,
+          "stdev_ms": 0.514,
           "peak_rss_mb": 5.38,
           "samples_ms": [
-            13.049,
-            10.812,
-            10.215,
-            8.765,
-            7.877
+            7.234,
+            7.006,
+            6.867,
+            8.0,
+            6.676
           ]
         },
         "binary_size_bytes": 52384
       },
       "awl": {
         "compile": {
-          "median_ms": 124.361,
-          "stdev_ms": 3.815,
-          "peak_rss_mb": 94.52,
+          "median_ms": 131.548,
+          "stdev_ms": 2.416,
+          "peak_rss_mb": 94.56,
           "samples_ms": [
-            128.243,
-            120.41,
-            119.306,
-            126.349,
-            124.361
+            131.548,
+            127.407,
+            131.405,
+            134.078,
+            131.943
           ]
         },
         "runtime": {
-          "median_ms": 7.145,
-          "stdev_ms": 0.911,
+          "median_ms": 8.165,
+          "stdev_ms": 0.691,
           "peak_rss_mb": 6.31,
           "samples_ms": [
-            8.865,
-            7.145,
-            8.362,
-            6.809,
-            7.039
+            9.213,
+            8.165,
+            7.591,
+            8.899,
+            7.844
           ]
         },
         "binary_size_bytes": 50720
       },
-      "compile_time_delta_pct": -70.6,
-      "compile_rss_delta_pct": -48.3,
-      "runtime_delta_pct": -30.1,
+      "compile_time_delta_pct": -69.3,
+      "compile_rss_delta_pct": -48.4,
+      "runtime_delta_pct": 16.5,
       "binary_size_delta_pct": -3.2
     },
     "typecheck_16term_chain_note_not_identical_overloads": {
       "note": "Swift workload exercises custom overloaded '+' disjunctions; Awl disallows ambiguous ad-hoc operator overloads by design",
       "swift": {
-        "median_ms": 2694.655,
-        "stdev_ms": 48.982,
-        "peak_rss_mb": 71.89,
+        "median_ms": 2697.964,
+        "stdev_ms": 59.992,
+        "peak_rss_mb": 71.84,
         "samples_ms": [
-          2694.655,
-          2733.149,
-          2631.613,
-          2722.246,
-          2630.397
+          2697.964,
+          2675.266,
+          2793.06,
+          2631.046,
+          2720.755
         ]
       },
       "awl": {
-        "median_ms": 18.278,
-        "stdev_ms": 0.127,
+        "median_ms": 19.706,
+        "stdev_ms": 0.455,
         "peak_rss_mb": 21.42,
         "samples_ms": [
-          18.165,
-          18.396,
-          18.169,
-          18.44,
-          18.278
+          20.308,
+          19.706,
+          19.811,
+          19.636,
+          19.035
         ]
       },
       "compile_time_delta_pct": -99.3

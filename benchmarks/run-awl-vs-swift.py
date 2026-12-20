@@ -104,6 +104,7 @@ def main() -> int:
         pairs = [
             ("01_minimal", "01_minimal.swift", "01_minimal.awl", ["-parse-as-library"], []),
             ("02_arith_loop", "02_arith_loop.swift", "02_arith_loop.awl", [], []),
+            ("05_arc_objects", "05_arc_objects.swift", "05_arc_objects.awl", [], []),
             ("07_appkit_minimal", "07_appkit_minimal.swift", "07_appkit_minimal.awl", [], ["--objc", "-framework", "AppKit"]),
         ]
         for key, sw_name, awl_name, sw_extra, awl_extra in pairs:
