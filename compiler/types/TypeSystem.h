@@ -56,12 +56,20 @@ struct EnumVariantInfo {
   std::vector<uint32_t> payload_offsets;
 };
 
+struct VtableEntry {
+  SymbolId name = kInvalidSymbolId;
+  DeclId decl_id = kInvalidDecl;
+  std::string link_name;
+  bool is_final = false;
+};
+
 struct TypeInfo {
   TypeKind kind = TypeKind::Error;
   SymbolId name = kInvalidSymbolId;
   DeclId decl_id = kInvalidDecl;
   bool is_noncopyable = false;
   bool is_objc = false;
+  bool is_final = false;
   uint32_t size = 0;
   uint32_t align = 1;
   uint32_t instance_size = 0;      // Heap object size for Class (header + fields)
@@ -72,6 +80,7 @@ struct TypeInfo {
   TypeId inner = kInvalidTypeId;       // Optional<T>
   TypeId super_type = kInvalidTypeId;  // Class inheritance
   std::vector<FieldLayout> fields;
+  std::vector<VtableEntry> vtable;
   std::vector<EnumVariantInfo> variants;
   std::vector<TypeId> param_types;
   std::vector<TypeId> generic_args;
@@ -103,6 +112,7 @@ class TypeRegistry {
   TypeId intern_optional(TypeId inner);
   TypeId intern_array(TypeId elem);
   TypeId intern_tuple(const std::vector<TypeId> &elems);
+  TypeId intern_function(const std::vector<TypeId> &params, TypeId ret);
   TypeId register_nominal(TypeInfo info);
   TypeInfo &mut_info(TypeId id) { return types_[id]; }
   const TypeInfo &info(TypeId id) const { return types_[id]; }
@@ -116,6 +126,7 @@ class TypeRegistry {
   bool is_awl_refcounted(TypeId id) const;
   bool is_niche_optional(TypeId id) const;
   bool is_noncopyable(TypeId id) const;
+  bool is_subclass_of(TypeId sub, TypeId super) const;
   uint32_t int_bit_width(TypeId id) const;
   bool fits_int_literal(TypeId id, uint64_t val, bool negated) const;
   std::string format_type(TypeId id) const;
@@ -130,6 +141,7 @@ class TypeRegistry {
   std::unordered_map<TypeId, TypeId> optional_cache_;
   std::unordered_map<TypeId, TypeId> array_cache_;
   std::unordered_map<std::string, TypeId> tuple_cache_;
+  std::unordered_map<std::string, TypeId> func_cache_;
 
   TypeId error_ty_ = 0;
   TypeId void_ty_ = 0;

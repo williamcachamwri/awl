@@ -1,3 +1,4 @@
+#include <pthread.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -755,18 +756,39 @@ int run_multifile_build(CliOptions opts, const char *argv0) {
         if (failed.load()) break;
       }
     } else {
-      std::vector<std::thread> workers;
-      workers.reserve(num_threads);
+      struct WorkerCtx {
+        const std::vector<size_t> *misses;
+        std::atomic<size_t> *next_miss;
+        std::atomic<bool> *failed;
+        decltype(&compile_one) compile_fn;
+      };
+      WorkerCtx ctx{&misses, &next_miss, &failed, &compile_one};
+      auto worker_entry = [](void *arg) -> void * {
+        auto *c = static_cast<WorkerCtx *>(arg);
+        while (!c->failed->load()) {
+          size_t k = c->next_miss->fetch_add(1);
+          if (k >= c->misses->size()) break;
+          (*c->compile_fn)((*c->misses)[k]);
+        }
+        return nullptr;
+      };
+      pthread_attr_t attr;
+      pthread_attr_init(&attr);
+      // Match main-thread 8 MiB stack so parallel builds match single-thread depth limits.
+      pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
+      std::vector<pthread_t> workers(num_threads);
+      unsigned created = 0;
       for (unsigned t = 0; t < num_threads; ++t) {
-        workers.emplace_back([&]() {
-          while (!failed.load()) {
-            size_t k = next_miss.fetch_add(1);
-            if (k >= misses.size()) break;
-            compile_one(misses[k]);
-          }
-        });
+        if (pthread_create(&workers[t], &attr, worker_entry, &ctx) == 0) {
+          ++created;
+        } else {
+          worker_entry(&ctx);
+        }
       }
-      for (auto &w : workers) w.join();
+      pthread_attr_destroy(&attr);
+      for (unsigned t = 0; t < created; ++t) {
+        pthread_join(workers[t], nullptr);
+      }
     }
   }
 

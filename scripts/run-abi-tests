@@ -237,3 +237,28 @@ if "$AWLC" --typecheck "$TMP/bad_proto.awl" >"$TMP/bad_proto.log" 2>&1; then
 fi
 grep -q "S0034" "$TMP/bad_proto.log"
 echo "PASS tuples, extensions, protocols, generic constraints, and S0034 rejection (-O0 and -O2)"
+
+# 20. First-class functions, escaping capturing closures, nested closures, ARC env cleanup (-O0 and -O2)
+"$AWLC" -O0 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/closures_e2e.awl" -o "$TMP/clos_O0"
+"$TMP/clos_O0"
+"$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/closures_e2e.awl" -o "$TMP/clos_O2"
+"$TMP/clos_O2"
+echo "PASS closures, first-class functions, captures, nested closures, and zero-leak ARC env (-O0 and -O2)"
+
+# 21. Class inheritance, vtable dispatch, super, final devirtualization, S0035 rejection (-O0 and -O2)
+"$AWLC" --emit-ir "$REPO_ROOT/tests/abi/inheritance_e2e.awl" | grep -q "call_virtual"
+"$AWLC" -O0 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/inheritance_e2e.awl" -o "$TMP/inh_O0"
+"$TMP/inh_O0"
+"$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/inheritance_e2e.awl" -o "$TMP/inh_O2"
+"$TMP/inh_O2"
+cat > "$TMP/bad_override.awl" << 'EOF'
+class Base { func greet() -> Int64 { return 1 } }
+class Sub: Base { func greet() -> Int64 { return 2 } }
+func main() -> Int32 { return 0 }
+EOF
+if "$AWLC" --typecheck "$TMP/bad_override.awl" >"$TMP/bad_ov.log" 2>&1; then
+  echo "ERROR: awlc accepted override without override keyword" >&2
+  exit 1
+fi
+grep -q "S0035" "$TMP/bad_ov.log"
+echo "PASS class inheritance, vtable dispatch, super, final devirtualization, and S0035 (-O0 and -O2)"

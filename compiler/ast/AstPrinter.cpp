@@ -139,6 +139,7 @@ void print_expr(const ModuleAst &m, const StringInterner &in, ExprId id,
       break;
     case ExprKind::Ident: os << in.str(e.ident); break;
     case ExprKind::Self: os << "self"; break;
+    case ExprKind::Super: os << "super"; break;
     case ExprKind::Unary:
       os << "(" << unop_str(e.unary_op) << " ";
       print_expr(m, in, e.lhs, os);
@@ -189,6 +190,14 @@ void print_expr(const ModuleAst &m, const StringInterner &in, ExprId id,
         print_expr(m, in, e.elements[i], os);
       }
       os << ")";
+      break;
+    case ExprKind::Closure:
+      os << "{ (";
+      for (size_t i = 0; i < e.closure_param_names.size(); ++i) {
+        if (i) os << ", ";
+        os << in.str(e.closure_param_names[i]);
+      }
+      os << ") in ... }";
       break;
     case ExprKind::Cast:
       os << "(";

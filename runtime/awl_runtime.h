@@ -34,6 +34,8 @@ typedef struct awl_type_descriptor {
   uint32_t instance_size;
   uint32_t instance_align;
   awl_deinit_fn deinit;
+  const struct awl_type_descriptor *super_desc;
+  const void *const *vtable;
 } awl_type_descriptor;
 
 typedef struct awl_object_header {

@@ -15,6 +15,7 @@ enum class CallTargetKind : uint8_t {
   Invalid = 0,
   Function,
   Method,
+  VirtualMethod,
   StructCtor,
   ClassCtor,
   EnumVariant,
@@ -26,6 +27,7 @@ enum class CallTargetKind : uint8_t {
   BuiltinOld,
   ArrayAppend,
   ArrayPop,
+  Indirect,
 };
 
 struct ResolvedCall {
@@ -35,6 +37,7 @@ struct ResolvedCall {
   TypeId target_type = kInvalidTypeId;
   ExprId receiver = kInvalidExpr;
   uint32_t variant_tag = 0;
+  uint32_t vtable_slot = 0;
   bool can_throw = false;
   TypeId error_type = kInvalidTypeId;
   // Reordered argument ExprIds matching callee parameter order
@@ -59,6 +62,22 @@ struct FuncSig {
   TypeId error_type = kInvalidTypeId;
 };
 
+struct ClosureCapture {
+  SymbolId name = kInvalidSymbolId;
+  TypeId type = kInvalidTypeId;
+};
+
+struct ClosureInfo {
+  TypeId func_type = kInvalidTypeId;
+  TypeId env_type = kInvalidTypeId;
+  std::vector<SymbolId> param_names;
+  std::vector<TypeId> param_types;
+  TypeId return_type = kInvalidTypeId;
+  std::vector<ClosureCapture> captures;
+  ExprId implicit_ret_expr = kInvalidExpr;
+  std::string link_name;
+};
+
 struct GenericSpecialization {
   DeclId template_decl = kInvalidDecl;
   std::vector<TypeId> type_args;
@@ -70,6 +89,8 @@ struct GenericSpecialization {
   std::unordered_map<ExprId, uint32_t> enum_variant_tag;
   std::unordered_map<StmtId, std::vector<uint32_t>> switch_case_tags;
   std::unordered_map<StmtId, std::vector<TypeId>> stmt_tuple_types;
+  std::unordered_map<ExprId, ClosureInfo> closures;
+  std::unordered_map<ExprId, DeclId> fn_refs;
 };
 
 struct SemaResult {
@@ -90,6 +111,9 @@ struct SemaResult {
   std::unordered_map<ExprId, uint32_t> enum_variant_tag;
   std::unordered_map<StmtId, std::vector<uint32_t>> switch_case_tags;
   std::unordered_map<StmtId, std::vector<TypeId>> stmt_tuple_types;
+  std::unordered_map<ExprId, ClosureInfo> closures;
+  std::unordered_map<ExprId, DeclId> fn_refs;
+  std::vector<TypeId> closure_env_types;
   std::vector<TypeId> instantiated_structs;
   std::vector<GenericSpecialization> specializations;
 };
@@ -114,7 +138,10 @@ class Sema {
   void resolve_nominal_layouts();
   bool compute_struct_layout(TypeId tid, std::vector<uint8_t> &visit_state,
                              SourceSpan span);
+  bool compute_class_layout(TypeId tid, std::vector<uint8_t> &visit_state,
+                            SourceSpan span);
   void resolve_func_signatures();
+  void build_class_vtables();
   void validate_protocols();
   void check_generic_constraints(const Decl &gd, const std::vector<TypeId> &args,
                                  SourceSpan span);
@@ -126,8 +153,10 @@ class Sema {
   void check_stmt(StmtId sid, bool &guarantees_return);
   bool stmt_unconditionally_exits(StmtId sid) const;
   TypeId check_expr(ExprId eid, TypeId expected);
+  TypeId check_closure(ExprId eid, TypeId expected);
   TypeId synth_expr(ExprId eid);
   TypeId check_call(const Expr &e, ExprId eid);
+  TypeId check_indirect_call(const Expr &e, ExprId eid, TypeId fn_ty);
   bool check_lvalue_mutable(ExprId eid, SourceSpan span);
 
   TypeId resolve_type_ref(TypeRefId ref, uint32_t depth = 0);
@@ -145,6 +174,14 @@ class Sema {
   void pop_scope();
   bool define_local(Binding b);
   const Binding *lookup_local(SymbolId name) const;
+  const Binding *lookup_local_with_depth(SymbolId name, size_t &out_depth) const;
+  void record_capture(SymbolId name, TypeId type, size_t def_depth);
+
+  struct ClosureFrame {
+    size_t scope_base = 0;
+    std::vector<ClosureCapture> captures;
+    std::unordered_set<SymbolId> captured_set;
+  };
 
   const ModuleAst &mod_;
   StringInterner &interner_;
@@ -153,6 +190,8 @@ class Sema {
   SemaResult res_;
 
   std::vector<std::unordered_map<SymbolId, Binding>> scopes_;
+  std::vector<ClosureFrame> closure_stack_;
+  uint32_t closure_counter_ = 0;
   std::unordered_map<SymbolId, TypeId> type_param_env_;
   std::unordered_map<std::string, TypeId> generic_struct_cache_;
   std::unordered_map<std::string, uint32_t> generic_func_cache_;
@@ -181,6 +220,7 @@ class Sema {
   SymbolId sym_print_str_ = kInvalidSymbolId;
   SymbolId sym_cstr_ = kInvalidSymbolId;
   SymbolId sym_self_type_ = kInvalidSymbolId;
+  SymbolId sym_self_ = kInvalidSymbolId;
 };
 
 }  // namespace awl

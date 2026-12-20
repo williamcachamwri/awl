@@ -121,6 +121,28 @@ TypeId TypeRegistry::intern_tuple(const std::vector<TypeId> &elems) {
   return id;
 }
 
+TypeId TypeRegistry::intern_function(const std::vector<TypeId> &params, TypeId ret) {
+  std::string key;
+  for (size_t i = 0; i < params.size(); ++i) {
+    if (i) key += ",";
+    key += std::to_string(params[i]);
+  }
+  key += "->" + std::to_string(ret);
+  auto it = func_cache_.find(key);
+  if (it != func_cache_.end()) return it->second;
+
+  TypeInfo ti;
+  ti.kind = TypeKind::Function;
+  ti.param_types = params;
+  ti.return_type = ret;
+  ti.size = 16;   // { fn_ptr, env_ptr }
+  ti.align = 8;
+  TypeId id = static_cast<TypeId>(types_.size());
+  types_.push_back(std::move(ti));
+  func_cache_[key] = id;
+  return id;
+}
+
 TypeId TypeRegistry::register_nominal(TypeInfo info) {
   TypeId id = static_cast<TypeId>(types_.size());
   types_.push_back(std::move(info));
@@ -166,7 +188,7 @@ bool TypeRegistry::is_float(TypeId id) const {
 bool TypeRegistry::is_refcounted(TypeId id) const {
   if (id >= types_.size()) return false;
   if (types_[id].kind == TypeKind::Class || types_[id].kind == TypeKind::Array ||
-      types_[id].kind == TypeKind::ObjCId) {
+      types_[id].kind == TypeKind::Function || types_[id].kind == TypeKind::ObjCId) {
     return true;
   }
   if (types_[id].kind == TypeKind::Optional && types_[id].inner < types_.size()) {
@@ -178,7 +200,8 @@ bool TypeRegistry::is_refcounted(TypeId id) const {
 
 bool TypeRegistry::is_awl_refcounted(TypeId id) const {
   if (id >= types_.size()) return false;
-  if (types_[id].kind == TypeKind::Class || types_[id].kind == TypeKind::Array) {
+  if (types_[id].kind == TypeKind::Class || types_[id].kind == TypeKind::Array ||
+      types_[id].kind == TypeKind::Function) {
     return true;
   }
   if (types_[id].kind == TypeKind::Optional && types_[id].inner < types_.size()) {
@@ -199,6 +222,20 @@ bool TypeRegistry::is_niche_optional(TypeId id) const {
 bool TypeRegistry::is_noncopyable(TypeId id) const {
   if (id >= types_.size()) return false;
   return types_[id].is_noncopyable;
+}
+
+bool TypeRegistry::is_subclass_of(TypeId sub, TypeId super) const {
+  if (sub == super) return true;
+  if (sub >= types_.size() || super >= types_.size()) return false;
+  if (types_[sub].kind != TypeKind::Class || types_[super].kind != TypeKind::Class) {
+    return false;
+  }
+  TypeId cur = types_[sub].super_type;
+  for (int steps = 0; steps < 64 && cur != kInvalidTypeId && cur < types_.size(); ++steps) {
+    if (cur == super) return true;
+    cur = types_[cur].super_type;
+  }
+  return false;
 }
 
 uint32_t TypeRegistry::int_bit_width(TypeId id) const {
@@ -247,6 +284,15 @@ std::string TypeRegistry::format_type(TypeId id) const {
       out += format_type(ti.fields[i].type);
     }
     out += ")";
+    return out;
+  }
+  if (ti.kind == TypeKind::Function) {
+    std::string out = "(";
+    for (size_t i = 0; i < ti.param_types.size(); ++i) {
+      if (i) out += ", ";
+      out += format_type(ti.param_types[i]);
+    }
+    out += ") -> " + format_type(ti.return_type);
     return out;
   }
   if (ti.name != kInvalidSymbolId) {

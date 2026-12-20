@@ -218,6 +218,8 @@ class LlvmEmitter {
         for (const auto &f : ti.fields) elems.push_back(lower_type(f.type));
         return llvm::StructType::get(ctx_, elems);
       }
+      case TypeKind::Function:
+        return closure_ty_;
       default:
         return llvm::Type::getInt64Ty(ctx_);
     }
@@ -231,9 +233,10 @@ class LlvmEmitter {
     llvm::Type *ptr_ty = llvm::PointerType::getUnqual(ctx_);
 
     string_ty_ = llvm::StructType::create(ctx_, {ptr_ty, i64_ty}, "awl.String");
+    closure_ty_ = llvm::StructType::create(ctx_, {ptr_ty, ptr_ty}, "awl.Closure");
     obj_hdr_ty_ = llvm::StructType::create(ctx_, {ptr_ty, i64_ty}, "awl.ObjectHeader");
     type_desc_ty_ = llvm::StructType::create(
-        ctx_, {ptr_ty, i32_ty, i32_ty, ptr_ty}, "awl.TypeDescriptor");
+        ctx_, {ptr_ty, i32_ty, i32_ty, ptr_ty, ptr_ty, ptr_ty}, "awl.TypeDescriptor");
 
     trap_overflow_ = mod_.getOrInsertFunction(
         "awl_trap_overflow", llvm::FunctionType::get(void_ty, false));
@@ -339,6 +342,19 @@ class LlvmEmitter {
   void build_class_descriptors() {
     llvm::Type *i32_ty = llvm::Type::getInt32Ty(ctx_);
     llvm::Type *ptr_ty = llvm::PointerType::getUnqual(ctx_);
+    llvm::Constant *null_ptr =
+        llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptr_ty));
+
+    // Pass 1: create descriptor globals first so super_desc pointers can cross-reference.
+    for (TypeId tid : ir_.class_types) {
+      std::string cname = types_.format_type(tid);
+      auto *desc_gv = new llvm::GlobalVariable(
+          mod_, type_desc_ty_, true, llvm::GlobalValue::LinkOnceODRLinkage,
+          nullptr, "awl.desc." + cname);
+      class_descs_[tid] = desc_gv;
+    }
+
+    // Pass 2: emit vtables and fill descriptor initializers.
     for (TypeId tid : ir_.class_types) {
       const TypeInfo &ti = types_.info(tid);
       std::string cname = types_.format_type(tid);
@@ -349,21 +365,40 @@ class LlvmEmitter {
       name_gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
 
       std::string deinit_sym = "awl_deinit_" + cname;
-      llvm::Constant *deinit_ptr = llvm::ConstantPointerNull::get(
-          llvm::cast<llvm::PointerType>(ptr_ty));
+      llvm::Constant *deinit_ptr = null_ptr;
       auto dit = funcs_.find(deinit_sym);
       if (dit != funcs_.end()) deinit_ptr = dit->second;
+
+      llvm::Constant *super_ptr = null_ptr;
+      if (ti.super_type != kInvalidTypeId) {
+        auto sit = class_descs_.find(ti.super_type);
+        if (sit != class_descs_.end()) super_ptr = sit->second;
+      }
+
+      llvm::Constant *vtable_ptr = null_ptr;
+      if (!ti.vtable.empty()) {
+        std::vector<llvm::Constant *> slots;
+        slots.reserve(ti.vtable.size());
+        for (const auto &ve : ti.vtable) {
+          auto fit = funcs_.find(ve.link_name);
+          slots.push_back((fit != funcs_.end()) ? static_cast<llvm::Constant *>(fit->second)
+                                                : null_ptr);
+        }
+        auto *vt_arr_ty = llvm::ArrayType::get(ptr_ty, slots.size());
+        auto *vt_gv = new llvm::GlobalVariable(
+            mod_, vt_arr_ty, true, llvm::GlobalValue::LinkOnceODRLinkage,
+            llvm::ConstantArray::get(vt_arr_ty, slots), "awl.vtable." + cname);
+        vtable_ptr = vt_gv;
+      }
 
       uint32_t inst_size = ti.instance_size < 16 ? 16u : ti.instance_size;
       uint32_t inst_align = ti.instance_align < 8 ? 8u : ti.instance_align;
       llvm::Constant *init = llvm::ConstantStruct::get(
           type_desc_ty_,
           {name_gv, llvm::ConstantInt::get(i32_ty, inst_size),
-           llvm::ConstantInt::get(i32_ty, inst_align), deinit_ptr});
-      auto *desc_gv = new llvm::GlobalVariable(
-          mod_, type_desc_ty_, true, llvm::GlobalValue::LinkOnceODRLinkage,
-          init, "awl.desc." + cname);
-      class_descs_[tid] = desc_gv;
+           llvm::ConstantInt::get(i32_ty, inst_align), deinit_ptr,
+           super_ptr, vtable_ptr});
+      class_descs_[tid]->setInitializer(init);
     }
   }
 
@@ -1121,6 +1156,57 @@ class LlvmEmitter {
             }
             break;
           }
+          case IrOp::CallVirtual: {
+            llvm::Type *ptr_ty = llvm::PointerType::getUnqual(ctx_);
+            llvm::Value *self_ptr = vals[inst.operands[0]];
+            llvm::Value *desc_slot = builder_.CreateStructGEP(obj_hdr_ty_, self_ptr, 0);
+            llvm::Value *desc_ptr = builder_.CreateLoad(ptr_ty, desc_slot);
+            llvm::Value *vt_slot = builder_.CreateStructGEP(type_desc_ty_, desc_ptr, 5);
+            llvm::Value *vt_ptr = builder_.CreateLoad(ptr_ty, vt_slot);
+            llvm::Value *fn_slot = builder_.CreateConstInBoundsGEP1_32(
+                ptr_ty, vt_ptr, inst.aux_index);
+            llvm::Value *fn_ptr = builder_.CreateLoad(ptr_ty, fn_slot);
+            std::vector<llvm::Type *> ptys;
+            std::vector<llvm::Value *> args;
+            ptys.reserve(inst.operands.size());
+            args.reserve(inst.operands.size());
+            for (ValueId opv : inst.operands) {
+              llvm::Value *av = vals[opv];
+              ptys.push_back(av->getType());
+              args.push_back(av);
+            }
+            llvm::FunctionType *fty =
+                llvm::FunctionType::get(lower_type(inst.type), ptys, false);
+            llvm::Value *call_v = builder_.CreateCall(fty, fn_ptr, args);
+            if (inst.result != kInvalidValue) res = call_v;
+            break;
+          }
+          case IrOp::MakeClosure: {
+            llvm::Function *callee = funcs_.at(inst.callee_name);
+            llvm::Value *agg = llvm::PoisonValue::get(closure_ty_);
+            agg = builder_.CreateInsertValue(agg, callee, 0);
+            res = builder_.CreateInsertValue(agg, vals[inst.operands[0]], 1);
+            break;
+          }
+          case IrOp::CallIndirect: {
+            llvm::Value *clos = vals[inst.operands[0]];
+            llvm::Value *fn_ptr = builder_.CreateExtractValue(clos, 0);
+            llvm::Value *env_ptr = builder_.CreateExtractValue(clos, 1);
+            std::vector<llvm::Type *> ptys;
+            std::vector<llvm::Value *> args;
+            ptys.push_back(llvm::PointerType::getUnqual(ctx_));
+            args.push_back(env_ptr);
+            for (size_t ai = 1; ai < inst.operands.size(); ++ai) {
+              llvm::Value *av = vals[inst.operands[ai]];
+              ptys.push_back(av->getType());
+              args.push_back(av);
+            }
+            llvm::FunctionType *fty =
+                llvm::FunctionType::get(lower_type(inst.type), ptys, false);
+            llvm::Value *call_v = builder_.CreateCall(fty, fn_ptr, args);
+            if (inst.result != kInvalidValue) res = call_v;
+            break;
+          }
           case IrOp::PrintInt:
             builder_.CreateCall(print_i64_, {vals[inst.operands[0]]});
             break;
@@ -1226,12 +1312,22 @@ class LlvmEmitter {
           case IrOp::AssertMainActor:
             builder_.CreateCall(assert_main_actor_);
             break;
-          case IrOp::Retain:
-            builder_.CreateCall(retain_fn_, {vals[inst.operands[0]]});
+          case IrOp::Retain: {
+            llvm::Value *v = vals[inst.operands[0]];
+            if (types_.info(fn.value_types[inst.operands[0]]).kind == TypeKind::Function) {
+              v = builder_.CreateExtractValue(v, 1);
+            }
+            builder_.CreateCall(retain_fn_, {v});
             break;
-          case IrOp::Release:
-            builder_.CreateCall(release_fn_, {vals[inst.operands[0]]});
+          }
+          case IrOp::Release: {
+            llvm::Value *v = vals[inst.operands[0]];
+            if (types_.info(fn.value_types[inst.operands[0]]).kind == TypeKind::Function) {
+              v = builder_.CreateExtractValue(v, 1);
+            }
+            builder_.CreateCall(release_fn_, {v});
             break;
+          }
           case IrOp::WeakStore:
             builder_.CreateCall(weak_assign_fn_,
                                 {vals[inst.operands[0]], vals[inst.operands[1]]});
@@ -1332,6 +1428,7 @@ class LlvmEmitter {
   std::unordered_map<TypeId, llvm::DIType *> di_types_;
 
   llvm::StructType *string_ty_ = nullptr;
+  llvm::StructType *closure_ty_ = nullptr;
   llvm::StructType *obj_hdr_ty_ = nullptr;
   llvm::StructType *type_desc_ty_ = nullptr;
   llvm::FunctionCallee trap_overflow_;

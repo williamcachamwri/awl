@@ -489,6 +489,8 @@ static const awl_type_descriptor kAwlVecDesc = {
     (uint32_t)sizeof(AwlVec),
     (uint32_t)_Alignof(AwlVec),
     awl_vec_deinit,
+    NULL,
+    NULL,
 };
 
 static void awl_vec_reserve_internal(AwlVec *v, int64_t min_cap) {

@@ -1,0 +1,94 @@
+extern func awl_debug_live_objects() -> Int64
+
+func live_count() -> Int64 {
+  unsafe {
+    return awl_debug_live_objects()
+  }
+}
+
+class Box {
+  var val: Int64
+  init(val: Int64) {
+    self.val = val
+  }
+  func make_adder() -> (Int64) -> Int64 {
+    return { (delta: Int64) -> Int64 in
+      return self.val + delta
+    }
+  }
+}
+
+struct Handler {
+  let cb: (Int64) -> Int64
+}
+
+func triple(x: Int64) -> Int64 {
+  return x * 3
+}
+
+func apply(x: Int64, f: (Int64) -> Int64) -> Int64 {
+  return f(x)
+}
+
+func map_i64(items: [Int64], f: (Int64) -> Int64) -> [Int64] {
+  var out: [Int64] = []
+  for v in items {
+    out.append(f(v))
+  }
+  return out
+}
+
+func make_adder(base: Int64) -> (Int64) -> Int64 {
+  return { (x: Int64) -> Int64 in x + base }
+}
+
+func make_box_reader(v: Int64) -> () -> Int64 {
+  let b = Box(val: v)
+  return { () -> Int64 in b.val * 2 }
+}
+
+func test_closures() -> Bool {
+  // 1. Explicit closure & function reference
+  let dbl: (Int64) -> Int64 = { (x: Int64) -> Int64 in x * 2 }
+  if dbl(21) != 42 { return false }
+  if apply(x: 7, f: triple) != 21 { return false }
+
+  // 2. Contextually inferred parameter & return types
+  if apply(x: 10, f: { v in v + 5 }) != 15 { return false }
+  let mapped = map_i64(items: [1, 2, 3, 4], f: { n in n * n })
+  if mapped.count != 4 || mapped[0] != 1 || mapped[3] != 16 { return false }
+
+  // 3. Escaping closure capturing primitive value
+  let add100 = make_adder(base: 100)
+  if add100(23) != 123 { return false }
+
+  // 4. Escaping closure capturing ARC class instance
+  let reader = make_box_reader(v: 33)
+  if reader() != 66 { return false }
+
+  // 5. Closure inside method capturing `self`
+  let box = Box(val: 50)
+  let box_add = box.make_adder()
+  if box_add(7) != 57 { return false }
+
+  // 6. Nested closure capturing outer scope variable
+  let k: Int64 = 5
+  let outer: (Int64) -> (Int64) -> Int64 = { a in
+    return { b in a + b + k }
+  }
+  let inner = outer(10)
+  if inner(20) != 35 { return false }
+
+  // 7. Function value stored in struct field
+  let h = Handler(cb: { x in x + 9 })
+  if h.cb(11) != 20 { return false }
+
+  return true
+}
+
+func main() -> Int32 {
+  let base = live_count()
+  if !test_closures() { return 1 }
+  if live_count() != base { return 2 }
+  return 0
+}

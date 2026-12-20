@@ -25,6 +25,8 @@ static const awl_type_descriptor kTestNodeDesc = {
     sizeof(TestNode),
     alignof(TestNode),
     test_node_deinit,
+    nullptr,
+    nullptr,
 };
 
 AWL_TEST(runtime_arc_lifecycle_and_chain_destruction) {

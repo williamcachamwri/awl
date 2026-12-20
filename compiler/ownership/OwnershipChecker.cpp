@@ -173,14 +173,19 @@ class FuncOwnershipChecker {
           sig = &sema_.specializations[static_cast<size_t>(rc.spec_index)].sig;
         } else if ((rc.kind == CallTargetKind::Function ||
                     rc.kind == CallTargetKind::Method ||
+                    rc.kind == CallTargetKind::VirtualMethod ||
                     rc.kind == CallTargetKind::ClassCtor) &&
                    rc.func_decl != kInvalidDecl) {
           sig = &sema_.func_sigs.at(rc.func_decl);
         }
 
-        if (rc.kind == CallTargetKind::Method && rc.receiver != kInvalidExpr) {
+        if ((rc.kind == CallTargetKind::Method ||
+             rc.kind == CallTargetKind::VirtualMethod) &&
+            rc.receiver != kInvalidExpr) {
           SymbolId recv_root = root_ident(rc.receiver);
           if (recv_root != kInvalidSymbolId) any_accessed.insert(recv_root);
+          check_expr(rc.receiver, state, false);
+        } else if (rc.kind == CallTargetKind::Indirect && rc.receiver != kInvalidExpr) {
           check_expr(rc.receiver, state, false);
         }
 
@@ -234,6 +239,23 @@ class FuncOwnershipChecker {
       case ExprKind::StringInterp:
         for (ExprId el : e.elements) check_expr(el, state, false);
         break;
+      case ExprKind::Closure: {
+        auto cit = sema_.closures.find(eid);
+        if (cit != sema_.closures.end()) {
+          for (const auto &cap : cit->second.captures) {
+            check_read(cap.name, e.span, state);
+          }
+          StateMap clos_state = state;
+          for (size_t i = 0; i < cit->second.param_names.size() &&
+                             i < cit->second.param_types.size(); ++i) {
+            TypeId pt = cit->second.param_types[i];
+            clos_state[cit->second.param_names[i]] =
+                LocalInfo{pt, types_.is_noncopyable(pt), BindingState::Init, SourceSpan{}};
+          }
+          check_stmt(e.closure_body, clos_state);
+        }
+        break;
+      }
       case ExprKind::Ternary:
         check_expr(e.lhs, state, false);
         {

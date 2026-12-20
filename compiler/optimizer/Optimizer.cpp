@@ -259,6 +259,7 @@ bool contract_arc_function(IrFunction &fn, const TypeRegistry &types,
         // destructor timing or drop an alias.
         if (cur.op == IrOp::Release || cur.op == IrOp::CallDirect ||
             cur.op == IrOp::CallExtern || cur.op == IrOp::CallThrowing ||
+            cur.op == IrOp::CallVirtual || cur.op == IrOp::CallIndirect ||
             cur.op == IrOp::AssertCheck || cur.op == IrOp::AssertMainActor ||
             cur.op == IrOp::WeakStore || cur.op == IrOp::WeakLoad ||
             cur.op == IrOp::WeakDestroy || cur.op == IrOp::ArrayNew ||

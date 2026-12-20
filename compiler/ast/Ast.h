@@ -107,6 +107,7 @@ enum class ExprKind : uint8_t {
   StringInterp,
   Ident,
   Self,
+  Super,
   Unary,
   Binary,
   Call,
@@ -115,6 +116,7 @@ enum class ExprKind : uint8_t {
   Index,
   ArrayLit,
   TupleLit,
+  Closure,
   Cast,
   Ternary,
 };
@@ -144,6 +146,10 @@ struct Expr {
   TypeRefId target_type = kInvalidTypeRef;
   std::vector<CallArg> call_args;
   std::vector<ExprId> elements;
+  std::vector<SymbolId> closure_param_names;
+  std::vector<TypeRefId> closure_param_types;
+  TypeRefId closure_ret = kInvalidTypeRef;
+  StmtId closure_body = kInvalidStmt;
 };
 
 enum class StmtKind : uint8_t {

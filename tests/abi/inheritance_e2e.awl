@@ -1,0 +1,115 @@
+extern func awl_debug_live_objects() -> Int64
+
+func live_count() -> Int64 {
+  unsafe {
+    return awl_debug_live_objects()
+  }
+}
+
+class Tag {
+  var code: Int64
+  init(code: Int64) {
+    self.code = code
+  }
+}
+
+class Animal {
+  var weight: Int64
+  var tag: Tag
+
+  init(weight: Int64, tag: Tag) {
+    self.weight = weight
+    self.tag = tag
+  }
+
+  func sound_code() -> Int64 {
+    return 1
+  }
+
+  final func kind_base() -> Int64 {
+    return self.weight + self.tag.code
+  }
+}
+
+class Dog: Animal {
+  var speed: Int64
+
+  init(weight: Int64, tag: Tag, speed: Int64) {
+    self.weight = weight
+    self.tag = tag
+    self.speed = speed
+  }
+
+  override func sound_code() -> Int64 {
+    return super.sound_code() + 10
+  }
+}
+
+final class Wolf: Dog {
+  var pack: Int64
+
+  init(weight: Int64, tag: Tag, speed: Int64, pack: Int64) {
+    self.weight = weight
+    self.tag = tag
+    self.speed = speed
+    self.pack = pack
+  }
+
+  override func sound_code() -> Int64 {
+    return super.sound_code() + 100
+  }
+}
+
+func call_poly(a: Animal) -> Int64 {
+  return a.sound_code() + a.kind_base()
+}
+
+func make_as_animal(is_wolf: Bool) -> Animal {
+  if is_wolf {
+    return Wolf(weight: 40, tag: Tag(code: 3), speed: 60, pack: 5)
+  }
+  return Dog(weight: 20, tag: Tag(code: 2), speed: 30)
+}
+
+func test_inheritance() -> Bool {
+  let a = Animal(weight: 10, tag: Tag(code: 1))
+  let d = Dog(weight: 20, tag: Tag(code: 2), speed: 30)
+  let w = Wolf(weight: 40, tag: Tag(code: 3), speed: 60, pack: 5)
+
+  // Direct + polymorphic vtable dispatch
+  if a.sound_code() != 1 { return false }
+  if d.sound_code() != 11 { return false }
+  if w.sound_code() != 111 { return false }
+
+  if call_poly(a: a) != 12 { return false }
+  if call_poly(a: d) != 33 { return false }
+  if call_poly(a: w) != 154 { return false }
+
+  // Heterogenous [Animal] array holding Base, Sub, and Final Sub-Sub!
+  let zoo: [Animal] = [a, d, w]
+  var sum: Int64 = 0
+  for pet in zoo {
+    sum += pet.sound_code()
+  }
+  if sum != 123 { return false }
+
+  // Function returning Base from Sub/Wolf + optional Base?
+  let p1 = make_as_animal(is_wolf: false)
+  let p2 = make_as_animal(is_wolf: true)
+  if p1.sound_code() != 11 || p2.sound_code() != 111 { return false }
+
+  let opt_a: Animal? = Wolf(weight: 5, tag: Tag(code: 7), speed: 1, pack: 2)
+  if let ua = opt_a {
+    if ua.sound_code() != 111 || ua.kind_base() != 12 { return false }
+  } else {
+    return false
+  }
+  return true
+}
+
+func main() -> Int32 {
+  let base = live_count()
+  if !test_inheritance() { return 1 }
+  if live_count() != base { return 2 }
+  return 0
+}

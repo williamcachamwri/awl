@@ -80,6 +80,9 @@ enum class IrOp : uint8_t {
   CallDirect,
   CallExtern,
   CallThrowing,
+  CallVirtual,
+  MakeClosure,
+  CallIndirect,
   PrintInt,
   PrintFloat,
   PrintStr,
@@ -137,6 +140,8 @@ inline bool has_side_effects(IrOp op) {
     case IrOp::CallDirect:
     case IrOp::CallExtern:
     case IrOp::CallThrowing:
+    case IrOp::CallVirtual:
+    case IrOp::CallIndirect:
     case IrOp::PrintInt:
     case IrOp::PrintFloat:
     case IrOp::PrintStr:

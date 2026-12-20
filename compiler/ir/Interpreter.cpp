@@ -608,6 +608,9 @@ class IrInterpreter {
           case IrOp::ArrayPush:
           case IrOp::ArrayElemPtr:
           case IrOp::ArrayPop:
+          case IrOp::MakeClosure:
+          case IrOp::CallIndirect:
+          case IrOp::CallVirtual:
           case IrOp::ContractReq:
           case IrOp::ContractEns:
           case IrOp::AssertMainActor:

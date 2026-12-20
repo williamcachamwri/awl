@@ -1175,6 +1175,13 @@ ExprId Parser::parse_prefix() {
       e.span = sp;
       return mod_.add_expr(std::move(e));
     }
+    case TokenKind::KwSuper: {
+      advance();
+      Expr e;
+      e.kind = ExprKind::Super;
+      e.span = sp;
+      return mod_.add_expr(std::move(e));
+    }
     case TokenKind::LParen: {
       advance();
       ExprId first = parse_expr();
@@ -1208,6 +1215,77 @@ ExprId Parser::parse_prefix() {
       expect(TokenKind::RBracket, "']'");
       e.span.end = peek().offset;
       return mod_.add_expr(std::move(e));
+    }
+    case TokenKind::LBrace: {
+      advance();  // '{'
+      Expr clos;
+      clos.kind = ExprKind::Closure;
+      clos.span = sp;
+      if (match(TokenKind::LParen)) {
+        if (!check(TokenKind::RParen)) {
+          do {
+            if (!check(TokenKind::Identifier)) {
+              diags_.error("P0007", peek().span(file_id_), "expected closure parameter name");
+              break;
+            }
+            clos.closure_param_names.push_back(advance().symbol);
+            if (match(TokenKind::Colon)) {
+              clos.closure_param_types.push_back(parse_type());
+            } else {
+              clos.closure_param_types.push_back(kInvalidTypeRef);
+            }
+          } while (match(TokenKind::Comma));
+        }
+        expect(TokenKind::RParen, "')'");
+        if (match(TokenKind::Arrow)) {
+          clos.closure_ret = parse_type();
+        }
+        expect(TokenKind::KwIn, "'in'");
+      } else if (match(TokenKind::KwIn)) {
+        // Zero-parameter closure: `{ in ... }`
+      } else if (check(TokenKind::Identifier)) {
+        // Look ahead to verify `ident (, ident)* in`
+        size_t scan = 0;
+        bool has_in = false;
+        while (peek(scan).kind == TokenKind::Identifier) {
+          ++scan;
+          if (peek(scan).kind == TokenKind::Comma) {
+            ++scan;
+            continue;
+          }
+          if (peek(scan).kind == TokenKind::KwIn) {
+            has_in = true;
+          }
+          break;
+        }
+        if (has_in) {
+          do {
+            clos.closure_param_names.push_back(advance().symbol);
+            clos.closure_param_types.push_back(kInvalidTypeRef);
+          } while (match(TokenKind::Comma));
+          expect(TokenKind::KwIn, "'in'");
+        }
+      }
+      Stmt blk;
+      blk.kind = StmtKind::Block;
+      blk.span = peek().span(file_id_);
+      skip_semicolons();
+      while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
+        size_t before = pos_;
+        StmtId st = parse_stmt();
+        if (st != kInvalidStmt) {
+          blk.stmts.push_back(st);
+        } else {
+          if (pos_ == before) advance();
+          synchronize_stmt();
+        }
+        skip_semicolons();
+      }
+      expect(TokenKind::RBrace, "'}'");
+      blk.span.end = peek().offset;
+      clos.closure_body = mod_.add_stmt(std::move(blk));
+      clos.span.end = peek().offset;
+      return mod_.add_expr(std::move(clos));
     }
     default:
       diags_.error("P0016", sp,
