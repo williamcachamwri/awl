@@ -630,6 +630,107 @@ class IrLowerer {
     return coerce_niche(v, ety, target_ty, e.span);
   }
 
+
+  // ---- Borrow-bind analysis for `if let` / `while let` ----------------------
+  bool expr_uses(ExprId id, SymbolId sym) const {
+    if (id == kInvalidExpr) return false;
+    const Expr &e = mod_.exprs[id];
+    if (e.kind == ExprKind::Ident && e.ident == sym) return true;
+    if (expr_uses(e.lhs, sym) || expr_uses(e.rhs, sym)) return true;
+    for (const auto &a : e.call_args) if (expr_uses(a.value, sym)) return true;
+    for (ExprId el : e.elements) if (expr_uses(el, sym)) return true;
+    return false;
+  }
+
+  bool stmt_uses(StmtId id, SymbolId sym) const {
+    if (id == kInvalidStmt) return false;
+    const Stmt &s = mod_.stmts[id];
+    if (s.var_name == sym) return true;  // shadowing: be conservative
+    if (expr_uses(s.cond, sym) || expr_uses(s.init_expr, sym) ||
+        expr_uses(s.target, sym) || expr_uses(s.value, sym) ||
+        expr_uses(s.decreases, sym)) return true;
+    for (ExprId inv : s.invariants) if (expr_uses(inv, sym)) return true;
+    if (stmt_uses(s.then_body, sym) || stmt_uses(s.else_body, sym)) return true;
+    for (StmtId c : s.stmts) if (stmt_uses(c, sym)) return true;
+    for (const auto &sc : s.switch_cases) {
+      for (SymbolId b : sc.bindings) if (b == sym) return true;
+      for (StmtId c : sc.body) if (stmt_uses(c, sym)) return true;
+    }
+    return false;
+  }
+
+  bool stmt_has_defer(StmtId id) const {
+    if (id == kInvalidStmt) return false;
+    const Stmt &s = mod_.stmts[id];
+    if (s.kind == StmtKind::Defer) return true;
+    if (stmt_has_defer(s.then_body) || stmt_has_defer(s.else_body)) return true;
+    for (StmtId c : s.stmts) if (stmt_has_defer(c)) return true;
+    for (const auto &sc : s.switch_cases)
+      for (StmtId c : sc.body) if (stmt_has_defer(c)) return true;
+    return false;
+  }
+
+  // Does any `inout root` / assignment to root appear in this statement tree?
+  // `nested` is set when such a write occurs anywhere but a direct child slot
+  // of the examined block (handled by the caller).
+  bool expr_inouts(ExprId id, SymbolId root) const {
+    if (id == kInvalidExpr) return false;
+    const Expr &e = mod_.exprs[id];
+    if (e.kind == ExprKind::Unary && e.unary_op == UnaryOp::Inout &&
+        mod_.exprs[e.lhs].kind == ExprKind::Ident && mod_.exprs[e.lhs].ident == root)
+      return true;
+    if (expr_inouts(e.lhs, root) || expr_inouts(e.rhs, root)) return true;
+    for (const auto &a : e.call_args) if (expr_inouts(a.value, root)) return true;
+    for (ExprId el : e.elements) if (expr_inouts(el, root)) return true;
+    return false;
+  }
+
+  bool stmt_writes_root(StmtId id, SymbolId root) const {
+    if (id == kInvalidStmt) return false;
+    const Stmt &s = mod_.stmts[id];
+    if (s.kind == StmtKind::Assign && mod_.exprs[s.target].kind == ExprKind::Ident &&
+        mod_.exprs[s.target].ident == root) return true;
+    if (s.var_name == root) return true;  // shadowing
+    if (expr_inouts(s.cond, root) || expr_inouts(s.init_expr, root) ||
+        expr_inouts(s.value, root) || expr_inouts(s.target, root)) return true;
+    if (stmt_writes_root(s.then_body, root) || stmt_writes_root(s.else_body, root)) return true;
+    for (StmtId c : s.stmts) if (stmt_writes_root(c, root)) return true;
+    for (const auto &sc : s.switch_cases)
+      for (StmtId c : sc.body) if (stmt_writes_root(c, root)) return true;
+    return false;
+  }
+
+  // True when `let var = <local ident>` may bind +0 (no retain/release):
+  // the source slot is not written while `var` is still used.
+  bool can_borrow_bind(ExprId init, StmtId body, SymbolId var) const {
+    if (init == kInvalidExpr || body == kInvalidStmt) return false;
+    const Expr &ie = mod_.exprs[init];
+    if (ie.kind != ExprKind::Ident) return false;
+    const LocalSlot *src = lookup_local(ie.ident);
+    if (!src || src->is_inout_param) return false;
+    SymbolId root = ie.ident;
+    if (root == var) return false;
+    if (stmt_has_defer(body)) return false;
+    const Stmt &b = mod_.stmts[body];
+    if (b.kind != StmtKind::Block) return !stmt_writes_root(body, root);
+    for (size_t i = 0; i < b.stmts.size(); ++i) {
+      StmtId c = b.stmts[i];
+      const Stmt &cs = mod_.stmts[c];
+      bool direct_assign = cs.kind == StmtKind::Assign &&
+                           mod_.exprs[cs.target].kind == ExprKind::Ident &&
+                           mod_.exprs[cs.target].ident == root &&
+                           !expr_inouts(cs.value, root);
+      if (direct_assign) {
+        // `var` may be read by the RHS (evaluated before the store) but never after.
+        for (size_t j = i + 1; j < b.stmts.size(); ++j)
+          if (stmt_uses(b.stmts[j], var)) return false;
+      } else if (stmt_writes_root(c, root)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   void emit_throw_value(ValueId err_v, TypeId err_ty, SourceSpan sp) {
     if (cur_terminated()) return;
     // Release any pending statement temporaries along the error path without
@@ -719,7 +820,10 @@ class IrLowerer {
         if (s.var_name != kInvalidSymbolId) {
           TypeId opt_ty = (*cur_expr_types_)[s.init_expr];
           TypeId inner_ty = (*cur_stmt_var_types_)[sid];
-          ValueId opt_v = lower_owned_expr(s.init_expr, opt_ty);
+          bool borrow_bind = is_arc(inner_ty) &&
+                             can_borrow_bind(s.init_expr, s.then_body, s.var_name);
+          ValueId opt_v = borrow_bind ? lower_expr(s.init_expr)
+                                      : lower_owned_expr(s.init_expr, opt_ty);
           flush_stmt_temps(s.span);
 
           ValueId ok = fn_->new_value(types_.bool_ty());
@@ -771,7 +875,7 @@ class IrLowerer {
           st.span = s.span;
           emit(std::move(st));
 
-          bool owned = is_arc(inner_ty);
+          bool owned = is_arc(inner_ty) && !borrow_bind;
           LocalSlot ls{slot, inner_ty, false, owned};
           scopes_.back().locals[s.var_name] = ls;
           if (owned) scopes_.back().owned_arc_slots.push_back(ls);
@@ -861,8 +965,11 @@ class IrLowerer {
           TypeId opt_ty = (*cur_expr_types_)[s.init_expr];
           TypeId inner_ty = (*cur_stmt_var_types_)[sid];
 
+          bool borrow_bind = is_arc(inner_ty) &&
+                             can_borrow_bind(s.init_expr, s.then_body, s.var_name);
           cur_bb_ = header_bb;
-          ValueId opt_v = lower_owned_expr(s.init_expr, opt_ty);
+          ValueId opt_v = borrow_bind ? lower_expr(s.init_expr)
+                                      : lower_owned_expr(s.init_expr, opt_ty);
           flush_stmt_temps(s.span);
           ValueId ok = fn_->new_value(types_.bool_ty());
           IrInst chk;
@@ -910,7 +1017,7 @@ class IrLowerer {
           st.span = s.span;
           emit(std::move(st));
 
-          bool owned = is_arc(inner_ty);
+          bool owned = is_arc(inner_ty) && !borrow_bind;
           LocalSlot ls{slot, inner_ty, false, owned};
           scopes_.back().locals[s.var_name] = ls;
           if (owned) scopes_.back().owned_arc_slots.push_back(ls);

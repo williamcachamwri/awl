@@ -122,8 +122,20 @@ func runLinkedListTest() {
     head = Node(value: i, next: head)
     i += 1
   }
+  unsafe {
+    awl_debug_reset_counters()
+  }
   let total = sumList(head)
   assert total == 50005000
+  // Borrow-bound `while let` traversal: one retain + one release per node, not two.
+  var trav_retains: UInt64 = 0
+  var trav_releases: UInt64 = 0
+  unsafe {
+    trav_retains = awl_debug_retain_ops()
+    trav_releases = awl_debug_release_ops()
+  }
+  assert trav_retains <= 10001
+  assert trav_releases <= 10001
 
   let partial = sumFirstFive(head)
   assert partial == 10000 + 9999 + 9998 + 9997 + 9996
