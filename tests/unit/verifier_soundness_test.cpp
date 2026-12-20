@@ -102,4 +102,17 @@ AWL_TEST(verifier_proves_loop_termination_with_decreases) {
   AWL_CHECK(out.find("decreases") != std::string::npos);
 }
 
+AWL_TEST(verifier_checks_old_inout_postconditions) {
+  AWL_CHECK(verifies("verified func bump(x: inout Int64)\n"
+                     "  requires x < 1000\n"
+                     "  requires x > -1000\n"
+                     "  ensures x == old(x) + 1\n"
+                     "{\n  x += 1\n}\n"));
+  AWL_CHECK(!verifies("verified func badBump(x: inout Int64)\n"
+                      "  requires x < 1000\n"
+                      "  requires x > -1000\n"
+                      "  ensures x == old(x) + 2\n"
+                      "{\n  x += 1\n}\n"));
+}
+
 int main() { return awl::test::run_all_tests(); }

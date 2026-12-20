@@ -20,6 +20,7 @@ Sema::Sema(const ModuleAst &mod, StringInterner &interner, TypeRegistry &types,
            DiagnosticEngine &diags)
     : mod_(mod), interner_(interner), types_(types), diags_(diags) {
   sym_result_ = interner_.intern("result");
+  sym_old_ = interner_.intern("old");
   sym_underscore_ = interner_.intern("_");
   sym_print_int_ = interner_.intern("printInt");
   sym_print_float_ = interner_.intern("printFloat");
@@ -647,6 +648,8 @@ const Sema::Binding *Sema::lookup_local(SymbolId name) const {
 void Sema::check_contract_expr(ExprId expr, const FuncSig &sig,
                                bool allow_result) {
   push_scope();
+  bool prev_ens = in_ensures_clause_;
+  in_ensures_clause_ = allow_result;
   if (allow_result && sig.return_type != types_.void_ty()) {
     define_local(Binding{sym_result_, sig.return_type, false,
                          OwnershipMod::Default, mod_.exprs[expr].span});
@@ -657,6 +660,7 @@ void Sema::check_contract_expr(ExprId expr, const FuncSig &sig,
                  "contract clause must have type Bool, found '" +
                      types_.format_type(ct) + "'");
   }
+  in_ensures_clause_ = prev_ens;
   pop_scope();
 }
 
@@ -1445,6 +1449,23 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
     return types_.error_ty();
   }
   SymbolId name = callee.ident;
+
+  if (name == sym_old_) {
+    if (!in_ensures_clause_) {
+      diags_.error("S0020", e.span, "'old(...)' is only permitted inside an 'ensures' clause");
+      return types_.error_ty();
+    }
+    if (e.call_args.size() != 1) {
+      diags_.error("S0019", e.span, "'old' expects exactly 1 argument");
+      return types_.error_ty();
+    }
+    TypeId inner_ty = synth_expr(e.call_args[0].value);
+    ResolvedCall rc;
+    rc.kind = CallTargetKind::BuiltinOld;
+    rc.ordered_args.push_back(e.call_args[0].value);
+    res_.calls[eid] = std::move(rc);
+    return inner_ty;
+  }
 
   if (name == sym_cstr_) {
     if (!in_unsafe_block_) {

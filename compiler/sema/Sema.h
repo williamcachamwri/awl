@@ -22,6 +22,7 @@ enum class CallTargetKind : uint8_t {
   BuiltinPrintFloat,
   BuiltinPrintStr,
   BuiltinCStr,
+  BuiltinOld,
 };
 
 struct ResolvedCall {
@@ -151,11 +152,13 @@ class Sema {
   bool inside_try_ = false;
   bool in_init_ = false;
   bool in_verified_func_ = false;
+  bool in_ensures_clause_ = false;
   bool in_unsafe_block_ = false;
   uint32_t loop_depth_ = 0;
   uint32_t defer_depth_ = 0;
   uint32_t defer_loop_base_ = 0;
   SymbolId sym_result_ = kInvalidSymbolId;
+  SymbolId sym_old_ = kInvalidSymbolId;
   SymbolId sym_underscore_ = kInvalidSymbolId;
   SymbolId sym_print_int_ = kInvalidSymbolId;
   SymbolId sym_print_float_ = kInvalidSymbolId;

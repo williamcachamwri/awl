@@ -663,9 +663,12 @@ class FuncVerifier {
     loops_.clear();
 
     PathState st;
+    entry_env_.clear();
     for (size_t i = 0; i < sig.param_names.size(); ++i) {
       std::string pname(interner_.str(sig.param_names[i]));
-      st.env[pname] = Term::make_var(pname);
+      Term pvar = Term::make_var(pname);
+      st.env[pname] = pvar;
+      entry_env_[pname] = pvar;
       if (types_.is_integer(sig.param_types[i])) {
         Interval tb = type_bounds(types_, sig.param_types[i]);
         st.tighten(pname, tb.lo, tb.hi);
@@ -869,6 +872,11 @@ class FuncVerifier {
         auto cit = sema_.calls.find(eid);
         if (cit == sema_.calls.end()) return Term::make_unknown();
         const ResolvedCall &rc = cit->second;
+        if (rc.kind == CallTargetKind::BuiltinOld) {
+          PathState old_st = st;
+          old_st.env = entry_env_;
+          return eval_expr(rc.ordered_args[0], old_st, false);
+        }
         if (rc.kind == CallTargetKind::Function || rc.kind == CallTargetKind::Method) {
           if (rc.spec_index >= 0) {
             record_obligation("verified_call", "call to generic function specialization",
@@ -1254,6 +1262,7 @@ class FuncVerifier {
   const Decl *current_fn_ = nullptr;
   const FuncSig *current_sig_ = nullptr;
   std::string current_fn_name_;
+  std::unordered_map<std::string, Term> entry_env_;
 };
 
 }  // namespace
