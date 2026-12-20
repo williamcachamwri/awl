@@ -16,6 +16,8 @@
 #include <llvm/Target/TargetOptions.h>
 #include <llvm/TargetParser/Triple.h>
 
+#include <algorithm>
+#include <functional>
 #include <mutex>
 #include <unordered_map>
 
@@ -325,7 +327,36 @@ class LlvmEmitter {
     }
     std::vector<llvm::Value *> vals(fn.value_types.size(), nullptr);
 
-    for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+    // Emit reachable blocks in Reverse Post-Order (RPO) so dominators are
+    // always lowered before uses regardless of block creation order.
+    std::vector<uint8_t> visited(fn.blocks.size(), 0);
+    std::vector<size_t> postorder;
+    postorder.reserve(fn.blocks.size());
+    std::function<void(size_t)> dfs = [&](size_t b) {
+      if (b >= fn.blocks.size() || visited[b]) return;
+      visited[b] = 1;
+      if (!fn.blocks[b].insts.empty()) {
+        const IrInst &term = fn.blocks[b].insts.back();
+        if (term.op == IrOp::Br) {
+          dfs(term.target_bb);
+        } else if (term.op == IrOp::CondBr) {
+          dfs(term.else_bb);
+          dfs(term.target_bb);
+        }
+      }
+      postorder.push_back(b);
+    };
+    dfs(0);
+    std::reverse(postorder.begin(), postorder.end());
+    // Erase any unreachable LLVM blocks so LLVM IR stays minimal and valid.
+    for (size_t i = 0; i < fn.blocks.size(); ++i) {
+      if (!visited[i]) {
+        bbs[i]->eraseFromParent();
+        bbs[i] = nullptr;
+      }
+    }
+
+    for (size_t bi : postorder) {
       builder_.SetInsertPoint(bbs[bi]);
       for (const IrInst &inst : fn.blocks[bi].insts) {
         llvm::Value *res = nullptr;

@@ -1,0 +1,81 @@
+final class Log {
+  var code: Int64
+  init(code: Int64) { self.code = code }
+  func push(digit: Int64) {
+    self.code = self.code * 10 + digit
+  }
+}
+
+func testDeferLifo(log: borrow Log) -> Int64 {
+  var ret: Int64 = 10
+  defer { log.push(digit: 1) }
+  defer { log.push(digit: 2) }
+  if true {
+    defer { log.push(digit: 3) }
+    log.push(digit: 4)
+  }
+  defer { ret = 99 }
+  // return evaluates `ret` (10) BEFORE running defers!
+  return ret
+}
+
+func testDeferWithLoopAndContinue(log: borrow Log) {
+  for i in 0..<4 {
+    defer { log.push(digit: 9) }
+    if i == 1 {
+      continue
+    }
+    if i == 3 {
+      break
+    }
+    log.push(digit: i)
+  }
+}
+
+func testRanges() {
+  var sum_half: Int64 = 0
+  for i in 0..<10 {
+    sum_half += i
+  }
+  assert sum_half == 45
+
+  var sum_closed: Int64 = 0
+  for i in 1...10 {
+    sum_closed += i
+  }
+  assert sum_closed == 55
+
+  // Empty ranges execute zero times
+  var empty_count: Int64 = 0
+  for _ in 5..<5 { empty_count += 1 }
+  for _ in 6...5 { empty_count += 1 }
+  assert empty_count == 0
+
+  // Closed range reaching UInt8.max (255) must not overflow!
+  var u8_sum: Int64 = 0
+  let lo: UInt8 = 250
+  let hi: UInt8 = 255
+  for v in lo...hi {
+    u8_sum += Int64(v)
+  }
+  assert u8_sum == 250 + 251 + 252 + 253 + 254 + 255
+}
+
+func main() -> Int32 {
+  let log = Log(code: 0)
+  let r = testDeferLifo(log: borrow log)
+  assert r == 10
+  // Inside if: push 4, then defer 3 -> 43; on return: defer 2, then defer 1 -> 4321
+  assert log.code == 4321
+
+  let log2 = Log(code: 0)
+  testDeferWithLoopAndContinue(log: borrow log2)
+  // i=0: push 0, defer 9 -> 09
+  // i=1: continue -> defer 9 -> 099
+  // i=2: push 2, defer 9 -> 09929
+  // i=3: break -> defer 9 -> 099299
+  assert log2.code == 99299
+
+  testRanges()
+  return 0
+}

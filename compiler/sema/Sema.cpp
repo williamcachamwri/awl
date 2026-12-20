@@ -354,6 +354,8 @@ void Sema::check_func_body(DeclId did) {
   in_verified_func_ = has_flag(fn.flags, DeclFlags::Verified);
   in_unsafe_block_ = false;
   loop_depth_ = 0;
+  defer_depth_ = 0;
+  defer_loop_base_ = 0;
 
   push_scope();
   for (size_t i = 0; i < fn.params.size(); ++i) {
@@ -550,7 +552,53 @@ void Sema::check_stmt(StmtId sid, bool &guarantees_return) {
       --loop_depth_;
       break;
     }
+    case StmtKind::ForIn: {
+      TypeId elem_ty = types_.error_ty();
+      if (s.init_expr != kInvalidExpr &&
+          mod_.exprs[s.init_expr].kind == ExprKind::Binary &&
+          (mod_.exprs[s.init_expr].binary_op == BinaryOp::RangeHalfOpen ||
+           mod_.exprs[s.init_expr].binary_op == BinaryOp::RangeClosed)) {
+        const Expr &rng = mod_.exprs[s.init_expr];
+        TypeId lt = synth_expr(rng.lhs);
+        if (lt != types_.error_ty()) {
+          TypeId rt = check_expr(rng.rhs, lt);
+          if (rt != types_.error_ty()) {
+            if (!types_.is_integer(lt)) {
+              diags_.error("S0017", rng.span,
+                           "for-in range bounds must have an integer type, found '" +
+                               types_.format_type(lt) + "'");
+            } else {
+              elem_ty = lt;
+            }
+          }
+        }
+        res_.expr_types[s.init_expr] = elem_ty;
+      } else {
+        diags_.error("S0024", s.span,
+                     "'for ... in' currently requires an integer range ('a..<b' or 'a...b')");
+      }
+      res_.stmt_var_types[sid] = elem_ty;
+      push_scope();
+      if (s.var_name != sym_underscore_) {
+        define_local(Binding{s.var_name, elem_ty, false, OwnershipMod::Default, s.span});
+      }
+      for (ExprId inv : s.invariants) {
+        TypeId it = check_expr(inv, types_.bool_ty());
+        if (it != types_.bool_ty() && it != types_.error_ty()) {
+          diags_.error("S0020", mod_.exprs[inv].span, "loop invariant must be Bool");
+        }
+      }
+      ++loop_depth_;
+      bool body_ret = false;
+      check_stmt(s.then_body, body_ret);
+      --loop_depth_;
+      pop_scope();
+      break;
+    }
     case StmtKind::Return: {
+      if (defer_depth_ > 0) {
+        diags_.error("S0025", s.span, "cannot 'return' out of a 'defer' block");
+      }
       if (s.value == kInvalidExpr) {
         if (current_return_ty_ != types_.void_ty()) {
           diags_.error("S0013", s.span,
@@ -569,11 +617,13 @@ void Sema::check_stmt(StmtId sid, bool &guarantees_return) {
     }
     case StmtKind::Break:
     case StmtKind::Continue:
-      if (loop_depth_ == 0) {
+      if (loop_depth_ == 0 || (defer_depth_ > 0 && loop_depth_ <= defer_loop_base_)) {
         diags_.error("S0014", s.span,
                      s.kind == StmtKind::Break
-                         ? "'break' outside loop"
-                         : "'continue' outside loop");
+                         ? (defer_depth_ > 0 ? "cannot 'break' out of a 'defer' block"
+                                             : "'break' outside loop")
+                         : (defer_depth_ > 0 ? "cannot 'continue' out of a 'defer' block"
+                                             : "'continue' outside loop"));
       }
       break;
     case StmtKind::Unsafe: {
@@ -613,8 +663,13 @@ void Sema::check_stmt(StmtId sid, bool &guarantees_return) {
       synth_expr(s.value);
       break;
     case StmtKind::Defer: {
+      uint32_t prev_base = defer_loop_base_;
+      defer_loop_base_ = loop_depth_;
+      ++defer_depth_;
       bool unused_ret = false;
       check_stmt(s.then_body, unused_ret);
+      --defer_depth_;
+      defer_loop_base_ = prev_base;
       break;
     }
     case StmtKind::Throw:

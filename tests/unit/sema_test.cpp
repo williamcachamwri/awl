@@ -142,4 +142,34 @@ AWL_TEST(sema_classes_methods_init_deinit_and_niche_optionals) {
   AWL_CHECK(types.is_awl_refcounted(opt_node));
 }
 
+AWL_TEST(sema_checks_for_in_ranges_and_rejects_escape_from_defer) {
+  SourceManager sm;
+  StringInterner interner;
+  TypeRegistry types(interner);
+
+  {
+    DiagnosticEngine d;
+    run_sema("func f() -> Int {\n"
+             "  var s: Int = 0\n"
+             "  for i in 1...10 { s += i }\n"
+             "  for _ in 0..<5 { s += 1 }\n"
+             "  return s\n"
+             "}\n",
+             sm, interner, d, types);
+    AWL_CHECK(!d.has_errors());
+  }
+  {
+    DiagnosticEngine d;
+    run_sema("func badDefer() -> Int { defer { return 1 }; return 0 }\n",
+             sm, interner, d, types);
+    AWL_CHECK(d.has_errors());
+  }
+  {
+    DiagnosticEngine d;
+    run_sema("func badDeferBreak() { for i in 0..<3 { defer { break } } }\n",
+             sm, interner, d, types);
+    AWL_CHECK(d.has_errors());
+  }
+}
+
 int main() { return awl::test::run_all_tests(); }

@@ -145,6 +145,7 @@ enum class StmtKind : uint8_t {
   VarDecl,
   If,
   While,
+  ForIn,
   Return,
   Throw,
   Break,

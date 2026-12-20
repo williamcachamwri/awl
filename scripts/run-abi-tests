@@ -40,3 +40,10 @@ fi
 "$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/class_arc_e2e.awl" -o "$TMP/class_arc_O2"
 "$TMP/class_arc_O2"
 echo "PASS native class ARC, deinit, borrow, and move tests (-O0 and -O2)"
+
+# 5. Native defer LIFO & for-in range loops (-O0 and -O2)
+"$AWLC" -O0 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/defer_for_e2e.awl" -o "$TMP/defer_for_O0"
+"$TMP/defer_for_O0"
+"$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/defer_for_e2e.awl" -o "$TMP/defer_for_O2"
+"$TMP/defer_for_O2"
+echo "PASS native defer and for-in range loop tests (-O0 and -O2)"

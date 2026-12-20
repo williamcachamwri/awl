@@ -348,6 +348,31 @@ class FuncOwnershipChecker {
         state = second_pass;
         break;
       }
+      case StmtKind::ForIn: {
+        if (s.init_expr != kInvalidExpr &&
+            mod_.exprs[s.init_expr].kind == ExprKind::Binary) {
+          check_expr(mod_.exprs[s.init_expr].lhs, state, false);
+          check_expr(mod_.exprs[s.init_expr].rhs, state, false);
+        }
+        StateMap body_state = state;
+        TypeId elem_ty = sema_.stmt_var_types[sid];
+        body_state[s.var_name] =
+            LocalInfo{elem_ty, false, BindingState::Init, SourceSpan{}};
+        check_stmt(s.then_body, body_state);
+        StateMap second_pass = join_states(state, body_state);
+        for (const auto &[sym, after] : body_state) {
+          auto before_it = state.find(sym);
+          if (before_it != state.end() &&
+              before_it->second.state == BindingState::Init &&
+              after.state == BindingState::Moved) {
+            diags_.error("O0002", after.moved_at,
+                         "binding '" + std::string(interner_.str(sym)) +
+                             "' moved inside loop without re-initialization");
+          }
+        }
+        state = second_pass;
+        break;
+      }
       case StmtKind::Return: {
         if (s.value != kInvalidExpr) {
           TypeId ret_expr_ty = sema_.expr_types[s.value];

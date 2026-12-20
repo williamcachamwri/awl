@@ -128,6 +128,7 @@ class IrLowerer {
   struct ScopeFrame {
     std::unordered_map<SymbolId, LocalSlot> locals;
     std::vector<LocalSlot> owned_arc_slots;
+    std::vector<StmtId> defers;
   };
 
   struct LoopTargets {
@@ -203,6 +204,13 @@ class IrLowerer {
   void emit_scope_releases(size_t keep_depth, SourceSpan sp) {
     if (cur_terminated()) return;
     for (size_t i = scopes_.size(); i > keep_depth; --i) {
+      // Execute registered defer blocks in LIFO order while local slots are still live.
+      std::vector<StmtId> defers_copy = scopes_[i - 1].defers;
+      for (auto dit = defers_copy.rbegin(); dit != defers_copy.rend(); ++dit) {
+        if (cur_terminated()) break;
+        lower_stmt(*dit);
+      }
+      if (cur_terminated()) break;
       const auto &slots = scopes_[i - 1].owned_arc_slots;
       for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
         ValueId cur = fn_->new_value(it->type);
@@ -844,6 +852,271 @@ class IrLowerer {
         cur_bb_ = exit_bb;
         break;
       }
+      case StmtKind::ForIn: {
+        const Expr &rng = mod_.exprs[s.init_expr];
+        bool is_closed = (rng.binary_op == BinaryOp::RangeClosed);
+        TypeId elem_ty = sema_.stmt_var_types[sid];
+        ValueId start_v = lower_expr(rng.lhs);
+        ValueId end_v = lower_expr(rng.rhs);
+        flush_stmt_temps(s.span);
+
+        ValueId iter_slot = fn_->new_value(elem_ty);
+        IrInst alloc;
+        alloc.op = IrOp::Alloca;
+        alloc.result = iter_slot;
+        alloc.type = elem_ty;
+        alloc.span = s.span;
+        emit(std::move(alloc));
+
+        IrInst st_init;
+        st_init.op = IrOp::Store;
+        st_init.type = elem_ty;
+        st_init.operands = {iter_slot, start_v};
+        st_init.span = s.span;
+        emit(std::move(st_init));
+
+        BlockId hdr_bb = is_closed ? kInvalidBlock : fn_->new_block("for_hdr");
+        BlockId body_bb = fn_->new_block("for_body");
+        BlockId step_bb = fn_->new_block("for_step");
+        BlockId exit_bb = fn_->new_block("for_exit");
+
+        if (is_closed) {
+          BlockId inc_bb = fn_->new_block("for_inc");
+          ValueId ok = fn_->new_value(types_.bool_ty());
+          IrInst cmp;
+          cmp.op = IrOp::CmpLe;
+          cmp.result = ok;
+          cmp.type = types_.bool_ty();
+          cmp.operands = {start_v, end_v};
+          cmp.span = s.span;
+          emit(std::move(cmp));
+
+          IrInst cbr;
+          cbr.op = IrOp::CondBr;
+          cbr.type = types_.void_ty();
+          cbr.operands = {ok};
+          cbr.target_bb = body_bb;
+          cbr.else_bb = exit_bb;
+          cbr.span = s.span;
+          emit(std::move(cbr));
+
+          cur_bb_ = body_bb;
+          size_t loop_depth = scopes_.size();
+          push_scope();
+          if (interner_.str(s.var_name) != "_") {
+            ValueId cur_v = fn_->new_value(elem_ty);
+            IrInst ld;
+            ld.op = IrOp::Load;
+            ld.result = cur_v;
+            ld.type = elem_ty;
+            ld.operands = {iter_slot};
+            ld.span = s.span;
+            emit(std::move(ld));
+
+            ValueId vslot = fn_->new_value(elem_ty);
+            IrInst va;
+            va.op = IrOp::Alloca;
+            va.result = vslot;
+            va.type = elem_ty;
+            va.span = s.span;
+            emit(std::move(va));
+
+            IrInst vst;
+            vst.op = IrOp::Store;
+            vst.type = elem_ty;
+            vst.operands = {vslot, cur_v};
+            vst.span = s.span;
+            emit(std::move(vst));
+            scopes_.back().locals[s.var_name] = LocalSlot{vslot, elem_ty, false, false};
+          }
+          loops_.push_back(LoopTargets{step_bb, exit_bb, loop_depth});
+          lower_stmt(s.then_body);
+          loops_.pop_back();
+          pop_scope(s.span);
+          if (!cur_terminated()) {
+            IrInst br;
+            br.op = IrOp::Br;
+            br.type = types_.void_ty();
+            br.target_bb = step_bb;
+            br.span = s.span;
+            emit(std::move(br));
+          }
+
+          cur_bb_ = step_bb;
+          ValueId cur2 = fn_->new_value(elem_ty);
+          IrInst ld2;
+          ld2.op = IrOp::Load;
+          ld2.result = cur2;
+          ld2.type = elem_ty;
+          ld2.operands = {iter_slot};
+          ld2.span = s.span;
+          emit(std::move(ld2));
+
+          ValueId at_end = fn_->new_value(types_.bool_ty());
+          IrInst eq;
+          eq.op = IrOp::CmpEq;
+          eq.result = at_end;
+          eq.type = types_.bool_ty();
+          eq.operands = {cur2, end_v};
+          eq.span = s.span;
+          emit(std::move(eq));
+
+          IrInst cbr2;
+          cbr2.op = IrOp::CondBr;
+          cbr2.type = types_.void_ty();
+          cbr2.operands = {at_end};
+          cbr2.target_bb = exit_bb;
+          cbr2.else_bb = inc_bb;
+          cbr2.span = s.span;
+          emit(std::move(cbr2));
+
+          cur_bb_ = inc_bb;
+          ValueId one = fn_->new_value(elem_ty);
+          IrInst c1;
+          c1.op = IrOp::ConstInt;
+          c1.result = one;
+          c1.type = elem_ty;
+          c1.int_imm = 1;
+          c1.span = s.span;
+          emit(std::move(c1));
+
+          ValueId nxt = fn_->new_value(elem_ty);
+          IrInst inc;
+          inc.op = IrOp::AddWrap;
+          inc.result = nxt;
+          inc.type = elem_ty;
+          inc.operands = {cur2, one};
+          inc.span = s.span;
+          emit(std::move(inc));
+
+          IrInst st_nxt;
+          st_nxt.op = IrOp::Store;
+          st_nxt.type = elem_ty;
+          st_nxt.operands = {iter_slot, nxt};
+          st_nxt.span = s.span;
+          emit(std::move(st_nxt));
+
+          IrInst back;
+          back.op = IrOp::Br;
+          back.type = types_.void_ty();
+          back.target_bb = body_bb;
+          back.span = s.span;
+          emit(std::move(back));
+        } else {
+          IrInst enter;
+          enter.op = IrOp::Br;
+          enter.type = types_.void_ty();
+          enter.target_bb = hdr_bb;
+          enter.span = s.span;
+          emit(std::move(enter));
+
+          cur_bb_ = hdr_bb;
+          ValueId cur_v = fn_->new_value(elem_ty);
+          IrInst ld;
+          ld.op = IrOp::Load;
+          ld.result = cur_v;
+          ld.type = elem_ty;
+          ld.operands = {iter_slot};
+          ld.span = s.span;
+          emit(std::move(ld));
+
+          ValueId ok = fn_->new_value(types_.bool_ty());
+          IrInst cmp;
+          cmp.op = IrOp::CmpLt;
+          cmp.result = ok;
+          cmp.type = types_.bool_ty();
+          cmp.operands = {cur_v, end_v};
+          cmp.span = s.span;
+          emit(std::move(cmp));
+
+          IrInst cbr;
+          cbr.op = IrOp::CondBr;
+          cbr.type = types_.void_ty();
+          cbr.operands = {ok};
+          cbr.target_bb = body_bb;
+          cbr.else_bb = exit_bb;
+          cbr.span = s.span;
+          emit(std::move(cbr));
+
+          cur_bb_ = body_bb;
+          size_t loop_depth = scopes_.size();
+          push_scope();
+          if (interner_.str(s.var_name) != "_") {
+            ValueId vslot = fn_->new_value(elem_ty);
+            IrInst va;
+            va.op = IrOp::Alloca;
+            va.result = vslot;
+            va.type = elem_ty;
+            va.span = s.span;
+            emit(std::move(va));
+
+            IrInst vst;
+            vst.op = IrOp::Store;
+            vst.type = elem_ty;
+            vst.operands = {vslot, cur_v};
+            vst.span = s.span;
+            emit(std::move(vst));
+            scopes_.back().locals[s.var_name] = LocalSlot{vslot, elem_ty, false, false};
+          }
+          loops_.push_back(LoopTargets{step_bb, exit_bb, loop_depth});
+          lower_stmt(s.then_body);
+          loops_.pop_back();
+          pop_scope(s.span);
+          if (!cur_terminated()) {
+            IrInst br;
+            br.op = IrOp::Br;
+            br.type = types_.void_ty();
+            br.target_bb = step_bb;
+            br.span = s.span;
+            emit(std::move(br));
+          }
+
+          cur_bb_ = step_bb;
+          ValueId cur2 = fn_->new_value(elem_ty);
+          IrInst ld2;
+          ld2.op = IrOp::Load;
+          ld2.result = cur2;
+          ld2.type = elem_ty;
+          ld2.operands = {iter_slot};
+          ld2.span = s.span;
+          emit(std::move(ld2));
+
+          ValueId one = fn_->new_value(elem_ty);
+          IrInst c1;
+          c1.op = IrOp::ConstInt;
+          c1.result = one;
+          c1.type = elem_ty;
+          c1.int_imm = 1;
+          c1.span = s.span;
+          emit(std::move(c1));
+
+          ValueId nxt = fn_->new_value(elem_ty);
+          IrInst inc;
+          inc.op = IrOp::AddWrap;
+          inc.result = nxt;
+          inc.type = elem_ty;
+          inc.operands = {cur2, one};
+          inc.span = s.span;
+          emit(std::move(inc));
+
+          IrInst st_nxt;
+          st_nxt.op = IrOp::Store;
+          st_nxt.type = elem_ty;
+          st_nxt.operands = {iter_slot, nxt};
+          st_nxt.span = s.span;
+          emit(std::move(st_nxt));
+
+          IrInst back;
+          back.op = IrOp::Br;
+          back.type = types_.void_ty();
+          back.target_bb = hdr_bb;
+          back.span = s.span;
+          emit(std::move(back));
+        }
+
+        cur_bb_ = exit_bb;
+        break;
+      }
       case StmtKind::Break: {
         if (!loops_.empty()) {
           emit_scope_releases(loops_.back().scope_depth, s.span);
@@ -1010,6 +1283,10 @@ class IrLowerer {
         flush_stmt_temps(s.span);
         break;
       case StmtKind::Defer:
+        if (!scopes_.empty() && s.then_body != kInvalidStmt) {
+          scopes_.back().defers.push_back(s.then_body);
+        }
+        break;
       case StmtKind::Throw:
         break;
     }

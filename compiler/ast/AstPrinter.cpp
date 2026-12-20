@@ -230,6 +230,18 @@ void print_stmt(const ModuleAst &m, const StringInterner &in, StmtId id,
       }
       print_stmt(m, in, s.then_body, depth + 1, os);
       break;
+    case StmtKind::ForIn:
+      os << "For " << in.str(s.var_name) << " in ";
+      print_expr(m, in, s.init_expr, os);
+      os << "\n";
+      for (ExprId inv : s.invariants) {
+        indent(os, depth + 1);
+        os << "Invariant ";
+        print_expr(m, in, inv, os);
+        os << "\n";
+      }
+      print_stmt(m, in, s.then_body, depth + 1, os);
+      break;
     case StmtKind::Return:
       os << "Return";
       if (s.value != kInvalidExpr) {

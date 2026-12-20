@@ -671,6 +671,26 @@ StmtId Parser::parse_while_stmt() {
   return mod_.add_stmt(std::move(s));
 }
 
+StmtId Parser::parse_for_stmt() {
+  SourceSpan start = advance().span(file_id_);  // for
+  Stmt s;
+  s.kind = StmtKind::ForIn;
+  s.span = start;
+  if (!check(TokenKind::Identifier)) {
+    diags_.error("P0014", peek().span(file_id_), "expected loop variable after 'for'");
+    return kInvalidStmt;
+  }
+  s.var_name = advance().symbol;
+  expect(TokenKind::KwIn, "'in'");
+  s.init_expr = parse_expr();
+  while (match(TokenKind::KwInvariant)) {
+    s.invariants.push_back(parse_expr());
+  }
+  s.then_body = parse_block();
+  s.span.end = peek().offset;
+  return mod_.add_stmt(std::move(s));
+}
+
 StmtId Parser::parse_return_stmt() {
   SourceSpan start = advance().span(file_id_);  // return
   Stmt s;
@@ -693,6 +713,7 @@ StmtId Parser::parse_stmt() {
   if (match(TokenKind::KwWeak)) return parse_var_stmt(true);
   if (check(TokenKind::KwIf)) return parse_if_stmt();
   if (check(TokenKind::KwWhile)) return parse_while_stmt();
+  if (check(TokenKind::KwFor)) return parse_for_stmt();
   if (check(TokenKind::KwReturn)) return parse_return_stmt();
   if (check(TokenKind::KwBreak)) {
     Stmt s;
