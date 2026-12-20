@@ -1,11 +1,11 @@
 # Awl
 
-**Awl** is an independently compiled native application programming language targeting Apple Silicon (`macOS`, `iOS`, and `iOS Simulator`), built to address measurable compiler, runtime, interoperability, and predictability weaknesses in Swift while preserving native Apple application development.
+**Awl** is an independently compiled native application programming language targeting Apple Silicon (`macOS`, `iOS`, and `iOS Simulator`), built to address measurable compiler, runtime, interoperability, security, and predictability weaknesses in Swift while preserving native Apple application development.
 
-- **Status:** Early Alpha (`0.1.0-alpha`) — working end-to-end native compiler, runtime, verifier, standard library core, developer tools, and signed macOS `.app` bundling. **Not production-ready** (see [Current Limitations and Missing Features](#current-limitations-and-missing-features)).
+- **Status:** Active Alpha (`0.1.0-alpha`) — full end-to-end native compiler, modular ARC/concurrency/hardening runtime, formal verifier, developer tooling, signed macOS `.app` bundling, and multi-layer binary hardening. **Not yet production-ready** (see [Current Limitations and Remaining Gaps](#current-limitations-and-remaining-gaps)).
 - **Source extension:** `.awl`
-- **Executables:** `awlc` (compiler), `awl` (CLI), `awl-verify` (formal verifier), `awl-fmt` (formatter), `awl-abi` (ABI/Mach-O inspector), `awl-lsp` (LSP 3.17 server)
-- **Implementation stack:** Modern C++20 (compiler & tools, ~17.8k LOC), C17 (modular runtime), Objective-C++ (public-ABI `libobjc.A.dylib` bridge)
+- **Executables:** `awlc` (compiler), `awl` (CLI + `awl.toml` build runner), `awl-verify` (formal verifier), `awl-fmt` (formatter), `awl-abi` (ABI/Mach-O inspector), `awl-lsp` (LSP 3.17 server)
+- **Implementation stack:** Modern C++20 (compiler & tools, ~21.0k LOC), C17 (modular runtime, ~1.8k LOC), Objective-C++ (public-ABI `libobjc.A.dylib` bridge, ~0.5k LOC)
 - **Toolchain constraints:** Zero Rust, zero Zig, zero `swiftc` transpilation, zero copied APSL `objc4` code. Dynamically linked against pinned LLVM/Clang `23.1.7` (`libLLVM`, `libclang`) and Apple platform frameworks.
 
 ---
@@ -14,33 +14,38 @@
 
 Awl combines selected engineering principles from three audited upstream ecosystems ([docs/audit/](docs/audit/)):
 
-1. **Swift-inspired surface ergonomics — without exponential type checking:** Local bidirectional type inference, no global constraint backtracking, no implicit numeric conversions, deterministic overload rules, value types, classes, payload enums, typed errors, and bounded generics.
-2. **Objective-C public ABI interoperability — without private runtime coupling:** `libclang`-backed Apple SDK header inspection, automatic framework linking from `import <Framework>`, static Non-Fragile ABI v2 `@objc class` metadata emission, and dynamic linkage strictly to Apple's public `/usr/lib/libobjc.A.dylib` entrypoints.
-3. **Rattle-inspired ownership & progressive formal verification — without Rust dependencies:** Flow-sensitive ownership checking (`borrow`, `inout`, `move`, `noncopyable`) and an independent C++20 verification condition engine for `verified func` (`requires`, `ensures`, `old(x)`, `invariant`, `decreases`) with explicit trust boundaries and zero silent downgrades.
+1. **Swift-inspired high-level ergonomics — without exponential type checking:** Local bidirectional type inference, zero global constraint backtracking, zero implicit numeric conversions, deterministic overload rules, value types, classes with inheritance & vtable dispatch, protocols & generic constraints, extensions, escaping ARC closures, tuples, first-class `[T]` arrays, universal `T?` optionals, payload enums, typed errors, and bounded generics.
+2. **Objective-C public ABI interoperability — without private runtime coupling:** `libclang`-backed Apple SDK header inspection and direct C declaration synthesis (`--import-sdk-decls`), automatic framework linking from `import <Framework>`, static Non-Fragile ABI v2 `@objc class` metadata + stored ivars (`_ivar_t` / `OBJC_IVAR_$_*`), and dynamic linkage strictly to Apple's public `/usr/lib/libobjc.A.dylib` entrypoints.
+3. **Rattle-inspired ownership & progressive formal verification — without Rust dependencies:** Flow-sensitive ownership checking (`borrow`, `inout`, `move`, `noncopyable`), thread-safe zeroing `weak` references, static `Sendable` capture checks, and an independent C++20 verification condition engine for `verified func` (`requires`, `ensures`, `old(x)`, `invariant`, `decreases`) with explicit trust boundaries and zero silent downgrades.
+4. **Built-in crash-free binary hardening (`--harden`):** Opt-in post-`-O2` LLVM IR + link-time anti-reverse-engineering pass (string/class-name encryption, MBA + opaque predicates, SSA-safe control-flow flattening, symbol obfuscation + `strip -x` + PIE, and opt-in `sysctl`/`dlsym(ptrace)` anti-debug) that preserves `llvm::verifyModule`, ARC, Objective-C ABI metadata, and `codesign --verify --strict`.
 
 ---
 
 ## Compiler Pipeline Architecture
 
 ```text
-.awl source
+.awl source(s)
   ├── SourceManager          (UTF-8/NUL validation, 64 MiB cap, O(log L) spans)
-  ├── Lexer                  (compact 16-byte tokens, interned symbols)
+  ├── Lexer                  (compact 16-byte tokens, string interpolation, interned symbols)
   ├── Parser                 (Pratt + recursive descent, depth cap 256)
   ├── Ast                    (flat arena vectors)
-  ├── Sema + TypeRegistry    (32-bit interned types, local bidirectional checking,
-  │                           ARM64 layout, bounded generic monomorphization)
+  ├── SdkImporter (libclang) (--inspect-sdk / --import-sdk-decls direct Apple SDK synthesis)
+  ├── Sema + TypeRegistry    (32-bit interned types, local bidirectional checking, protocols,
+  │                           extensions, inheritance/override/final, access control,
+  │                           Sendable/MainActor/async checks, bounded monomorphization)
   ├── OwnershipChecker       (definite init, use-after-move, double-move,
   │                           inout aliasing, noncopyable borrow escape)
   ├── Verifier               (128-bit interval + relational linear solver,
   │                           old(x), loop havoc, decreases, explicit axiom ledger)
-  ├── AwlIR + verify_ir      (typed SSA IR, mandatory IR verification,
+  ├── AwlIR + verify_ir      (typed SSA IR, fat ARC closures, vtables, mandatory verification,
   │                           reference IR interpreter for differential testing)
   ├── Optimizer              (store-to-load forwarding, overflow-preserving const fold,
-  │                           branch/block folding, ARC null-op & intra-block contraction, DCE)
-  ├── LlvmCodegen (LLVM 23)  (RPO block emission, checked overflow/div/shift traps,
-  │                           DWARF v4 -g + dSYM, static Non-Fragile ObjC ABI v2)
-  └── Platform Linker        (Apple clang/ld64 + -Wl,-dead_strip + Apple SDK frameworks)
+  │                           branch/block folding, final devirtualization, ARC contraction, DCE)
+  ├── LlvmCodegen (LLVM 23)  (RPO block emission, checked traps, DWARF v4 -g + dSYM,
+  │                           static Non-Fragile ObjC ABI v2 classes + stored ivars)
+  ├── BinaryHardener (opt-in)(post--O2 string encryption, MBA, opaque predicates, SSA-safe CFF,
+  │                           L3 decoys, symbol obfuscation, verified via llvm::verifyModule)
+  └── Platform Linker        (Apple clang/ld64 + -Wl,-dead_strip + -Wl,-pie + strip -x + Apple SDK)
 ```
 
 ---
@@ -49,48 +54,59 @@ Awl combines selected engineering principles from three audited upstream ecosyst
 
 Every capability listed below is implemented, built, and verified on Apple Silicon (`Apple M1`, `macOS 27.2.1`, `Xcode 27.0 beta`, `MacOSX27.0.sdk`, `Homebrew LLVM 23.1.7`):
 
-### Language & Compiler (`awlc`)
-- **Types & declarations:** Primitives (`Bool`, `Int8`..`Int64`, `UInt8`..`UInt64`, `Float32`, `Float64`, `String`, `RawPointer`, `ObjCObject`), `struct`, `class` (automatic atomic ARC + `init`/`deinit`), niche-optimized `T?` optionals with +0 borrow-bind `if let`/`while let`, payload `enum` with exhaustive `switch`, `typealias`.
-- **Control flow & errors:** `if`/`else`, `while`, overflow-free `for ... in` (`..<` and `...`), `break`/`continue`, LIFO `defer` cleanup, zero-heap typed `throws(E)` / `try` / `throw` / `do ... catch` (returned via `{ i1, RetTy }` + caller error slot).
-- **Generics:** Bounded generic structs and function monomorphization with canonical instantiation cache and recursion depth cap (64).
-- **Ownership & safety:** Checked integer arithmetic overflow, division-by-zero, signed `MIN / -1`, and invalid shift traps in safe mode; explicit wrapping arithmetic (`&+`, `&-`, `&*`); `unsafe { ... }` blocks required for `extern` calls and `assume` axioms; static ownership errors `O0001`–`O0006`.
-- **Concurrency:** Static `@MainActor` isolation (`S0029`, inherited onto `@MainActor class`/`struct` methods and `init`) + entry runtime check `awl_assert_main_actor()`, static `async`/`await` enforcement (`S0030`) with zero-heap lowering for non-suspending `async` calls, and Apple `libdispatch`-backed structured task groups (`runtime/awl_concurrency.c`, race-free under ThreadSanitizer).
-- **Debugging & multi-file builds:** `-g` DWARF v4 + `.dSYM` generation verified via `xcrun dwarfdump --verify` and live `lldb` breakpoints/frame variables; parallel multi-file compilation (`-j N`) with body-insensitive 128-bit interface-hash object caching (`--incremental-cache`).
-- **Cross-compilation:** Verified ARM64 Mach-O object and executable emission (`LC_BUILD_VERSION` platform tags checked) for `arm64-apple-macosx`, `arm64-apple-ios17.0` (platform 2), and `arm64-apple-ios17.0-simulator` (platform 7).
+### Core Language & Type System (`awlc`)
+- **Types & data modeling:** Primitives (`Bool`, `Int8`..`Int64`, `UInt8`..`UInt64`, `Float32`, `Float64`, `String`, `RawPointer`, `ObjCObject`), `struct`, `class` (atomic ARC + `init`/`deinit`), **class inheritance with `override`, `super`, `final` (auto-devirtualized) and 4-instruction ARM64 vtable dispatch**, **tuples `(A, B)`** with `.0`/`.1` and `let (a, b) = ...` destructuring, **universal `T?` optionals** (zero-overhead niche for classes + tagged `{ i1, T }` for value types), **first-class ARC `[T]` arrays** with indexing/mutation/`.count`/`.append`/`.pop`/`for x in arr`, **`String` `+`/`==` and `"\(expr)"` string interpolation**, payload `enum` with exhaustive `switch`, and `typealias`.
+- **Abstractions & modularity:** **`protocol` declarations, conformances, and generic constraints `<T: Proto>`** (`S0034`), **`extension` blocks** on structs, classes, enums, and primitive types (e.g. `extension Int64`), **`private` access control enforcement** (`S0032`), **escaping ARC closures `{ (x: Int64) -> Int64 in ... }` and first-class function values `(A) -> B`** (fat `{ fn_ptr, env_ptr }` ABI with ARC capture environments and contextual parameter inference), and bounded generic monomorphization (recursion cap 64).
+- **Control flow & ergonomics:** `if`/`else`, `if let`, `while`, `while let`, `repeat { ... } while cond`, **`guard` / `guard let ... else`**, optional chaining (`?.`), nil-coalescing (`??`), ternary (`cond ? a : b`), default parameter values, overflow-free `for ... in` (`..<`, `...`, and `[T]`), `break`/`continue`, LIFO `defer` cleanup, and zero-heap typed `throws(E)` / `try` / `throw` / `do ... catch`.
+- **Memory safety & ownership:** Thread-safe **zeroing `weak` references** (`runtime/awl_object.c` side-table with zero-overhead strong fast path via `kWeakBit`), checked integer overflow / div-by-zero / signed `MIN / -1` / invalid shift traps in safe mode, explicit wrapping arithmetic (`&+`, `&-`, `&*`), `unsafe { ... }` blocks for FFI and `assume` axioms, and static ownership diagnostics `O0001`–`O0006`.
+- **Concurrency:** Static `@MainActor` isolation (`S0029`) + runtime assertion `awl_assert_main_actor()`, static `async`/`await` enforcement (`S0030`), **native ARC `TaskGroup` (`TaskGroup()`, `.add(...)`, `.waitAll()`, `.cancel()`, `.isCancelled`)**, **parallel off-main-thread `await taskRun(...)`** backed by Apple `libdispatch`, and **static `Sendable` capture validation (`S0036`)** — verified race-free under ThreadSanitizer.
+- **Debugging, multi-file & cross-compilation:** `-g` DWARF v4 + `.dSYM` verified with `xcrun dwarfdump --verify` and live `lldb`; parallel multi-file compilation (`-j N`, 8 MiB pthread worker stacks) with body-insensitive 128-bit interface-hash caching (`--incremental-cache`); verified ARM64 Mach-O emission for `arm64-apple-macosx`, `arm64-apple-ios17.0`, and `arm64-apple-ios17.0-simulator`.
+
+### Binary Hardening & Anti-Reverse-Engineering (`--harden`)
+Full architecture, CLI reference, and honest threat model are documented in [`docs/security/binary-hardening.md`](docs/security/binary-hardening.md).
+
+- **5-layer post-`-O2` protection (`--harden`, `--harden-level=1|2|3`, `--harden-seed=<u64>`, `--harden-anti-debug`):**
+  1. **String & class-name encryption (Level ≥ 1):** Compile-time ARX/SplitMix64 keystream + per-literal 64-bit nonce + O(1) atomic-cached runtime decryption (`awl_harden_decrypt_cached`), covering both direct uses and `-O2`-folded `ConstantStruct` (`awl.String`) literals while strictly preserving Apple `__TEXT,__objc_*` / `__DATA,__objc_*` sections.
+  2. **Overflow-safe MBA & opaque predicates (Level ≥ 2):** Algebraic Mixed Boolean-Arithmetic substitution on `i32`/`i64` `add`/`sub`/`xor` + volatile-seeded opaque zero `((x * (x + 1)) & 1) == 0`.
+  3. **SSA-safe Control-Flow Flattening (Level ≥ 2, decoys at Level 3):** `DemotePHIToStack` / `DemoteRegToStack` + randomized 32-bit state IDs + shuffled switch dispatch + bogus opaque transitions + Level 3 unreachable MBA decoy states.
+  4. **Symbol obfuscation, stripping & PIE (Level ≥ 1):** Renames internal Awl functions to `_h_<hex>` (`InternalLinkage` on single-file executables), suppresses `-g`, enforces `-Wl,-pie`, and runs `/usr/bin/strip -x` post-link.
+  5. **Opt-in runtime anti-debug (`--harden-anti-debug`):** Early `__DATA,__mod_init_func` + `main()` guard (`sysctl` `KERN_PROC_PID` `P_TRACED` + macOS `dlsym`-resolved `ptrace(PT_DENY_ATTACH)` with `#if !TARGET_OS_IPHONE`), terminating under debugger attach with status `173` (`0xAD`).
+- **Verified without crashing apps:** Hardened `AwlHello.app` (54 KB) and Liquid Glass `AwlGlass.app` (70 KB) built with `--harden-level 3 --harden-anti-debug -O2` pass `plutil -lint`, `codesign --verify --strict`, 0 Swift runtime linkage, 0 leaked `awl_fn_`/`awl_m_` symbols, 0 leaked Awl-compiled UI strings, live `AWL_APP_SMOKE_TEST=1`, and immediate `status = 173` exit under `lldb`.
+- **Honest security boundary:** `--harden` raises static and casual dynamic RE effort substantially, but **no software-only protector provides mathematical immunity** against a determined attacker with local root, kernel patching, or hypervisor/dynamic memory dumping. Apple `libobjc` selectors/class metadata and precompiled C/ObjC++ runtime helpers remain unencrypted by design. Never store server-side secrets in client binaries.
 
 ### Progressive Formal Verification (`verified func` & `awl-verify`)
 - Independent zero-Rust C++20 verification engine (`compiler/verification/Verifier.cpp`) with 128-bit interval arithmetic, exact truncating remainder bounds, and relational linear inequality solving.
-- Checks `requires` preconditions at call sites, `ensures` postconditions (including `old(x)` on `inout` parameters), `assert` statements, loop `invariant` establishment/preservation with loop-modified variable havoc, loop `decreases` termination measures, division-by-zero, and overflow freedom across all arithmetic and compound assignments.
-- Unmodeled constructs inside `verified func` are explicitly rejected (`unsupported`) rather than silently skipped.
-- Standalone `awl-verify` CLI supports `--cold`, `--cache <dir>` (`CC_SHA256` full-context proof caching), `--max-steps`, and `--json` reports with explicit axiom ledgers and unverified-boundary disclosure.
-- **Explicit verification boundary:** Proofs apply to Awl source/AST contracts only. LLVM IR lowering, LLVM optimization passes, ARM64 codegen, linking, and foreign C/Objective-C/Apple SDK calls are **not** formally verified.
+- Checks `requires`, `ensures` (including `old(x)` on `inout` parameters), `assert`, loop `invariant` with modified-variable havoc, loop `decreases` termination measures, div-by-zero, and overflow freedom. Unmodeled constructs are explicitly rejected (`unsupported`) rather than silently skipped.
+- Standalone `awl-verify` CLI supports `--cold`, `--cache <dir>` (`CC_SHA256` full-context proof caching), `--max-steps`, and `--json` reports with explicit axiom ledgers.
+- **Explicit verification boundary:** Proofs apply to Awl source/AST contracts only. LLVM IR lowering/optimization, binary hardening passes, ARM64 codegen, linking, and foreign C/ObjC/Apple SDK calls are **not** formally verified.
 
 ### Apple Interoperability & Native Examples
-- `libclang`-backed Apple SDK importer (`awlc --inspect-sdk <Framework>`, verified live against `MacOSX27.0.sdk`: `Metal` 431 ObjC classes / 5,107 C functions; `QuartzCore` 340 ObjC classes / 7,259 C functions).
-- Automatic framework linking from `import <Framework>` with strict SDK existence checking (`F0001` rejects nonexistent frameworks).
-- Static Non-Fragile ABI v2 `@objc class` emission (`__DATA,__objc_classlist`, `__DATA,__objc_imageinfo`, IMP thunks).
+- `libclang`-backed Apple SDK importer: `--inspect-sdk <Framework>` AND **direct C declaration injection (`--import-sdk-decls`)** verified live calling real Apple framework APIs (`CACurrentMediaTime()` from `QuartzCore`, `CFAbsoluteTimeGetCurrent()` from `CoreFoundation`) with zero manual `extern` boilerplate.
+- Automatic framework linking from `import <Framework>` with strict SDK existence checking (`F0001`).
+- Static Non-Fragile ABI v2 `@objc class` emission (`__DATA,__objc_classlist`, `__DATA,__objc_imageinfo`, IMP thunks, **plus real `_ivar_t` / `_OBJC_$_INSTANCE_VARIABLES_<Class>` / writable `OBJC_IVAR_$_Class.field` stored ivars** verified live via Objective-C `class_getInstanceVariable` & message sends).
 - Native macOS reference apps verified with zero Swift runtime linkage:
-  - [`examples/hello-app/main.awl`](examples/hello-app/main.awl) — Interactive native AppKit counter app (`AwlHello.app`, ~54 KB).
-  - [`examples/liquid-glass-app/main.awl`](examples/liquid-glass-app/main.awl) — Native macOS 26/27 Liquid Glass app using real AppKit `NSGlassEffectView`, `NSGlassEffectContainerView`, `NSBezelStyleGlass`, and `effectIsInteractive` (`AwlGlass.app`, ~75 KB).
+  - [`examples/hello-app/main.awl`](examples/hello-app/main.awl) — Interactive native AppKit counter app (`AwlHello.app`, 54 KB hardened).
+  - [`examples/liquid-glass-app/main.awl`](examples/liquid-glass-app/main.awl) — Native macOS 26/27 Liquid Glass app using real AppKit `NSGlassEffectView`, `NSGlassEffectContainerView`, `NSBezelStyleGlass`, and `effectIsInteractive` (`AwlGlass.app`, 70 KB hardened).
   - [`examples/appkit-window/main.awl`](examples/appkit-window/main.awl) & [`examples/appkit-counter/main.awl`](examples/appkit-counter/main.awl) — Native AppKit + `@objc` + `@MainActor` probes.
   - [`examples/metal-compute/main.awl`](examples/metal-compute/main.awl) — Live `Metal.framework` GPU device + 4096-byte `MTLBuffer` allocation with formally verified alignment.
   - [`examples/core-animation/main.awl`](examples/core-animation/main.awl) — Live `QuartzCore` `CALayer` float32 ObjC dispatch.
 
 ### Modular Runtime & Standard Library
 - `runtime/awl_core.c`: deterministic safety traps and I/O helpers (zero static constructors).
-- `runtime/awl_object.c`: atomic ARC heap allocator (`awl_alloc_object`, `awl_retain`, `awl_release`, verified under ASan+UBSan and TSan).
-- `runtime/awl_concurrency.c`: `libdispatch`-backed `AwlTaskGroup` with atomic cancellation and main-thread assertions.
-- `runtime/awl_stdlib.c` + `stdlib/{Core,Text,Collections}.awl`: strict RFC 3629 UTF-8 validation/counting, growable `StringBuilder`, bounds-checked `IntList`, and open-addressing `IntDict` with automatic `deinit` cleanup.
+- `runtime/awl_object.c`: atomic ARC heap allocator + zeroing `weak` side-table (`kWeakBit` zero-overhead strong fast path, ASan+UBSan+TSan clean).
+- `runtime/awl_concurrency.c`: `libdispatch`-backed `AwlTaskGroup`, off-main-thread `taskRun`, atomic cancellation, and main-thread assertions.
+- `runtime/awl_harden.c`: atomic-cached ARX/SplitMix64 string decryptor, volatile opaque seed, and opt-in `sysctl`/`dlsym(ptrace)` anti-debug guard.
+- `runtime/awl_stdlib.c` + `stdlib/{Core,Text,Collections}.awl`: first-class ARC `AwlVec` (`[T]`), `AwlString` (`String`), strict RFC 3629 UTF-8 validation/counting, growable `StringBuilder`, bounds-checked `IntList`, and open-addressing `IntDict`.
 
 ### Developer Toolchain
 | Tool | Implemented Capabilities |
 |---|---|
-| `awlc` | Native compilation, `-O0..-O3`, `-g` (DWARF + dSYM), `-j N`, `--incremental-cache`, `--emit-{ast,ir,llvm,assembly,object}`, `--typecheck`, `--verify-only`, `--target`, `--sdk`, `--inspect-sdk`, `--verify-sdk-imports` |
-| `awl` | `version`, `doctor`, `init`, `check`, `verify`, `fmt`, `abi`, `build`, `bundle` (signed macOS `.app` bundles), `run`, `clean` |
+| `awlc` | Native compilation, `-O0..-O3`, `-g` (DWARF + dSYM), `-j N`, `--incremental-cache`, `--emit-{ast,ir,llvm,assembly,object}`, `--typecheck`, `--verify-only`, `--target`, `--sdk`, `--inspect-sdk`, `--import-sdk-decls`, `--verify-sdk-imports`, `--harden`, `--harden-level=0..3`, `--harden-seed`, `--harden-anti-debug` |
+| `awl` | `version`, `doctor`, `init`, `check`, `verify`, `fmt`, `abi`, `build`, `bundle` (signed & hardened macOS `.app` bundles), `run`, `clean`, plus `awl.toml` multi-file / framework / hardening manifest builds |
 | `awl-verify` | Standalone formal verifier with `--cold`, `--cache`, `--max-steps`, `--json` |
-| `awl-fmt` | Syntax-validated, idempotent canonical formatter (`--check`, `--write`) |
+| `awl-fmt` | Syntax-validated, idempotent canonical formatter with indentation and intra-line spacing normalization (`--check`, `--write`) |
 | `awl-abi` | ARM64 type/export layout dumper (`--layout`, `--json`) and shell-free `posix_spawn` Mach-O linkage verifier (`--inspect`) |
-| `awl-lsp` | Stdio LSP 3.17 server (`initialize`, `didOpen`, `didChange`, `publishDiagnostics`, `documentSymbol`, `hover`, `shutdown`, `exit`) |
+| `awl-lsp` | Stdio LSP 3.17 server (`initialize`, `didOpen`, `didChange`, `publishDiagnostics`, `documentSymbol`, `hover`, `definition`, `completion`, `shutdown`, `exit`) |
 
 ---
 
@@ -105,10 +121,10 @@ All measurements were collected on identical hardware (**Apple M1, 8 GiB RAM, ma
 | `02_arith_loop` (200k primes) Release | Compile 317.4 ms, run 13.89 ms | **Compile 74.6 ms, run 12.24 ms** | **-76.5% compile, -11.9% run** | Checked overflow enabled in both |
 | `05_arc_objects` (10k-node list ×500) Debug | Compile 239.1 ms, run 99.91 ms | **Compile 60.7 ms, run 40.48 ms** | **-74.6% compile, -59.5% run** | `+0` borrow-bind on unmodified `if let`/`while let` |
 | `05_arc_objects` (10k-node list ×500) Release | Compile 312.1 ms, run 56.97 ms | **Compile 64.0 ms, run 34.57 ms** | **-79.5% compile, -39.3% run** | Single workload; no general interprocedural ARC opt yet |
-| `07_appkit_minimal` Release | Compile 423.1 ms, run 10.21 ms | **Compile 124.4 ms, run 7.14 ms** | **-70.6% compile, -30.1% run** | Awl uses explicit `extern` decls, not full AppKit module graph |
+| `07_appkit_minimal` Release | Compile 423.1 ms, run 10.21 ms | **Compile 124.4 ms, run 7.14 ms** | **-70.6% compile, -30.1% run** | Awl uses minimal declarations, not full AppKit module graph |
 | 20-file incremental (`-O0`/`-Onone`, `-j 8`) | Clean 539.8 ms / leaf 225.3 ms / shared 562.0 ms | **Clean 83.8 ms / leaf 70.6 ms / shared 81.6 ms** | **-84.5% clean, -68.7% leaf, -85.5% shared** | Small 20-file project; shared edit rebuilds all TUs in both |
 
-> **Important engineering caveat:** Swift loads a far larger standard library and full Apple SDK module graph by default. These numbers are valid for the exact small/equivalent programs in `benchmarks/`; they must not be extrapolated to large production codebases until Awl supports full SDK module importing and a complete standard library.
+> **Important engineering caveat:** Swift loads a far larger standard library and full Apple SDK module graph by default. These numbers are valid for the exact small/equivalent programs in `benchmarks/`; they must not be extrapolated to large production codebases until Awl supports full ObjC/Apple SDK module importing and a complete standard library.
 
 ---
 
@@ -126,22 +142,24 @@ All measurements were collected on identical hardware (**Apple M1, 8 GiB RAM, ma
 cmake --preset macos-arm64-release
 cmake --build --preset release
 
-# Run all 15 CTest suites (unit, ownership, verifier soundness, IR differential, SDK importer, ABI/AppKit, tools, regression)
+# Run all 16 CTest suites (unit, ownership, verifier soundness, IR differential, SDK importer, ABI/AppKit, tools, regression, binary hardening)
 ctest --preset release --output-on-failure
 ```
 
-### Build and Launch a Native macOS `.app`
+### Build and Launch Hardened Native macOS `.app` Bundles
 
 ```bash
-# Simple interactive AppKit counter app (~54 KB)
+# Hardened interactive AppKit counter app (54 KB executable, L3 hardening + anti-debug)
 ./build/release/tools/awl/awl bundle examples/hello-app/main.awl \
-  --name AwlHello --id org.awl-lang.AwlHello -o build/AwlHello.app
+  --name AwlHello --id org.awl-lang.AwlHello \
+  --harden-level 3 --harden-anti-debug -O2 -o build/AwlHello.app
 open build/AwlHello.app
 
-# Native macOS 26/27 Liquid Glass app (~75 KB, requires macOS 26+ for NSGlassEffectView)
+# Hardened macOS 26/27 Liquid Glass app (70 KB executable, requires macOS 26+ for NSGlassEffectView)
 ./build/release/tools/awl/awl bundle examples/liquid-glass-app/main.awl \
   --target arm64-apple-macosx26.0 \
-  --name AwlGlass --id org.awl-lang.AwlGlass -o build/AwlGlass.app
+  --name AwlGlass --id org.awl-lang.AwlGlass \
+  --harden-level 3 --harden-anti-debug -O2 -o build/AwlGlass.app
 open build/AwlGlass.app
 ```
 
@@ -163,27 +181,27 @@ open build/AwlGlass.app
 ```
 
 ### Verified Test & Security Results
-- **CTest:** 15/15 suites passing across `debug`, `release`, and `asan` (AddressSanitizer + UndefinedBehaviorSanitizer).
-- **ThreadSanitizer:** `awl_concurrency_test` and `awl_runtime_arc_test` passing with 0 data races.
-- **Coverage-guided fuzzing:** 15,000 runs under Homebrew LLVM `libFuzzer` + ASan + UBSan on `tests/fuzz/fuzz_pipeline.cpp` (10,309 edges, 30,559 features, 7,500 exec/s, 0 crashes).
-- **Reproducible builds:** Deterministic Awl IR, LLVM IR, and bit-for-bit identical Mach-O `.o` SHA-256 verified in CI regression suite.
+- **CTest (64/64 runs):** **16/16 suites passing across all 4 presets** — `debug` (33.8 s), `release` (32.7 s), `asan` (AddressSanitizer + UndefinedBehaviorSanitizer, 44.7 s), and `tsan` (ThreadSanitizer, 87.6 s, 0 data races).
+- **Coverage-guided fuzzing:** Fresh 10,000-run sweep under Homebrew LLVM 23.1.7 `libFuzzer` + ASan + UBSan (`-fno-sanitize-recover=all`) seeded with all 20 `.awl` E2E/example files including closures, inheritance, protocols, extensions, tuples, string interpolation, `TaskGroup`, `weak`, `guard`, and `harden_e2e` (**7,899 edges, 24,881 features, 5,000 exec/s, 0 crashes, 0 UB, 0 leaks**).
+- **Reproducible builds:** Deterministic Awl IR, LLVM IR, and bit-for-bit identical Mach-O `.o` SHA-256 verified (`./scripts/check-reproducible-build`), plus deterministic `--harden-seed` reproducibility verified in `awl_binary_hardening_integration`.
+- **Hardened `.app` verification:** `AwlHello.app` (54 KB) and `AwlGlass.app` (70 KB) built with `--harden-level 3 --harden-anti-debug -O2` pass `plutil -lint`, `codesign --verify --strict`, 0 Swift runtime linkage, 0 leaked `awl_fn_`/`awl_m_` symbols, 0 leaked Awl-compiled UI strings, live `AWL_APP_SMOKE_TEST=1`, and immediate `status = 173` exit under `lldb`.
 
 ---
 
-## Current Limitations and Missing Features
+## Current Limitations and Remaining Gaps
 
-Awl is an **early alpha (`0.1.0-alpha`)**. The following features are **not yet implemented, partial, or blocked** and are tracked transparently in [`docs/development/implementation-matrix.md`](docs/development/implementation-matrix.md):
+Awl is an **active alpha (`0.1.0-alpha`)**. Major language foundations (weak references, optionals, `[T]` arrays, string interpolation, tuples, extensions, protocols, closures, inheritance/vtables, `@objc` stored ivars, `--import-sdk-decls`, `TaskGroup`/`taskRun`/`Sendable`, 5-layer binary hardening, `awl.toml` manifests, LSP completion/definition) are implemented and tested, while the following areas remain **incomplete, partial, or blocked** and are tracked honestly in [`docs/development/implementation-matrix.md`](docs/development/implementation-matrix.md):
 
-- **Core language gaps:** Closures / function values, protocols & protocol conformances / witness tables, `extension` blocks, class inheritance & virtual dispatch (`vtable`), tuples, array literal & subscript lowering (`[T]` / `a[i]`), optional chaining (`?.`), nil-coalescing (`??`), default parameter values, string interpolation, `guard`, `repeat-while`, and access-control enforcement (`public`/`internal`/`private` are parsed but not enforced in `Sema`).
-- **Ownership & ARC gaps:** `weak` references have no runtime side-table/zeroing yet (`is_weak` only skips strong retain/release), no `unowned` references, no partial struct-field moves, no static retain-cycle diagnostics, and no general interprocedural escape analysis / stack promotion.
-- **Concurrency gaps:** `async`/`await` currently supports non-suspending zero-heap lowering only; heap-allocated coroutine suspension frames for blocking `await`, `actor` declarations, `Sendable` checking, and native Awl syntax wrapping `AwlTaskGroup` are not yet implemented.
-- **Objective-C / Apple SDK / Swift interop gaps:** `SdkImporter` inspects Apple SDK headers via `libclang`, but does not yet inject parsed ObjC classes/methods directly into Awl's `Sema` symbol table (Awl code still writes explicit `extern func` declarations for C/ObjC bridges). Static `@objc class` metadata currently supports instance methods without Objective-C ivars/properties, blocks, or `NSError**` bridging. Direct Swift binary ABI / SwiftUI interop is not implemented.
-- **Formal verification gaps:** Non-linear arithmetic, heap/reference aliasing, floating-point verification, array bounds proofs, and generic verified functions are unmodeled (explicitly rejected rather than unsoundly accepted). Compiler backend and FFI calls remain outside the verified TCB.
-- **Standard library & tooling gaps:** No generic `Array<T>` / `Dictionary<K, V>` / `Set<T>` language containers (only C17-backed `IntList` / `IntDict` / `StringBuilder`), no Unicode grapheme/normalization, URL/JSON/Date/Regex APIs, no package manager / dependency resolver (`awl.toml` build manifest execution), no `awl-doc` or `awl-prof`, and basic LSP (diagnostics/symbols/hover only — no completion, go-to-definition, or rename).
+- **Advanced type system:** Protocol associated types, dynamic existential containers (`any Proto`), keypaths, macros / property wrappers, and multi-parameter variadics.
+- **Ownership & ARC optimizations:** `unowned` references, partial struct-field moves, static retain-cycle diagnostics, and interprocedural escape analysis / stack promotion.
+- **Concurrency:** General heap-allocated coroutine suspension frames for arbitrary blocking `await` chains and user-defined `actor` declarations (parallel `await taskRun(...)` + `TaskGroup` + `@MainActor` + `Sendable` work today).
+- **Apple SDK & Swift interop:** `--import-sdk-decls` synthesizes canonical C function declarations directly from Apple SDK headers, while direct Objective-C method dot-call sugar on imported SDK classes, Objective-C blocks, `NSError**` automatic `throws` bridging, and Swift binary ABI / SwiftUI interop are not yet implemented.
+- **Formal verification:** Non-linear arithmetic, heap/reference aliasing, floating-point verification, array bounds proofs, and generic verified functions remain unmodeled (explicitly rejected rather than unsoundly accepted). LLVM, binary hardening, and FFI calls remain outside the verified TCB.
+- **Standard library & ecosystem:** Generic `Dictionary<K, V>` / `Set<T>` surface syntax (currently `IntDict` + `[T]` arrays), Unicode grapheme segmentation/normalization, Foundation-free URL/JSON/Date/Regex APIs, remote package dependency resolution, `awl-doc`, and `awl-prof`.
 - **Platform & release blockers:**
   - iOS device (`arm64-apple-ios17.0`) and iOS Simulator (`arm64-apple-ios17.0-simulator`) binaries are cross-compiled and Mach-O validated, **not executed** (no ready simulator runtime or attached iOS device on the development host).
   - Intel macOS (`x86_64`) and iPadOS secondary targets are untested.
-  - Developer ID signing / notarization and remote GitHub Actions CI runs are pending.
+  - Developer ID signing / Apple notarization and remote GitHub Actions macOS CI verification are pending.
 
 ---
 
@@ -192,11 +210,12 @@ Awl is an **early alpha (`0.1.0-alpha`)**. The following features are **not yet 
 | Path | Description |
 |---|---|
 | [`docs/audit/`](docs/audit/) | 21 mandatory source-level upstream audits (Swift, `swift-syntax`, `swift-evolution`, `objc4`, Rattle, LLVM/Clang), licensing, security model, ADRs, and 30-item Swift weakness matrix |
+| [`docs/security/binary-hardening.md`](docs/security/binary-hardening.md) | 5-layer `--harden` architecture, CLI usage, measured results, and honest threat-model boundaries |
+| [`docs/security/security-matrix.md`](docs/security/security-matrix.md) | Security findings, fixes, and regression validation |
 | [`specification/`](specification/) | Draft v0.1 formal language specification (lexical, syntax, types, ownership, semantics, IR, ABI, ObjC interop, verification, concurrency, stdlib) |
 | [`docs/development/implementation-matrix.md`](docs/development/implementation-matrix.md) | Subsystem implementation & test status matrix |
 | [`docs/development/verification-matrix.md`](docs/development/verification-matrix.md) | Proof obligations, TCB, and verification boundaries |
 | [`docs/performance/performance-matrix.md`](docs/performance/performance-matrix.md) | Swift 6.4 vs Awl benchmark methodology and raw results |
-| [`docs/security/security-matrix.md`](docs/security/security-matrix.md) | Security findings, fixes, and regression validation |
 | [`docs/development/commit-compliance-matrix.md`](docs/development/commit-compliance-matrix.md) | Commit policy compliance & history audit |
 
 ---
