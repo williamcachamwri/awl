@@ -599,6 +599,15 @@ class IrInterpreter {
             if (p) *p = Val{};
             break;
           }
+          case IrOp::StringLen:
+          case IrOp::StrConcat:
+          case IrOp::StrFromVal:
+          case IrOp::StrEq:
+          case IrOp::ArrayNew:
+          case IrOp::ArrayCount:
+          case IrOp::ArrayPush:
+          case IrOp::ArrayElemPtr:
+          case IrOp::ArrayPop:
           case IrOp::ContractReq:
           case IrOp::ContractEns:
           case IrOp::AssertMainActor:

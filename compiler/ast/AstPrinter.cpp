@@ -113,6 +113,14 @@ void print_expr(const ModuleAst &m, const StringInterner &in, ExprId id,
     case ExprKind::IntLit: os << e.int_value; break;
     case ExprKind::FloatLit: os << e.float_value; break;
     case ExprKind::BoolLit: os << (e.bool_value ? "true" : "false"); break;
+    case ExprKind::StringInterp:
+      os << "Interp(";
+      for (size_t i = 0; i < e.elements.size(); ++i) {
+        if (i) os << " + ";
+        print_expr(m, in, e.elements[i], os);
+      }
+      os << ")";
+      break;
     case ExprKind::NilLit: os << "nil"; break;
     case ExprKind::StringLit:
       os << "\"";

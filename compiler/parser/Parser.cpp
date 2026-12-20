@@ -1107,6 +1107,35 @@ ExprId Parser::parse_prefix() {
       e.string_index = tok.symbol;
       return mod_.add_expr(std::move(e));
     }
+    case TokenKind::StringInterpPart: {
+      std::vector<ExprId> parts;
+      while (check(TokenKind::StringInterpPart)) {
+        Token p = advance();
+        Expr lit;
+        lit.kind = ExprKind::StringLit;
+        lit.span = p.span(file_id_);
+        lit.string_index = p.symbol;
+        parts.push_back(mod_.add_expr(std::move(lit)));
+        ExprId sub = parse_expr();
+        if (sub != kInvalidExpr) parts.push_back(sub);
+      }
+      if (check(TokenKind::StringLiteral)) {
+        Token tail = advance();
+        Expr lit;
+        lit.kind = ExprKind::StringLit;
+        lit.span = tail.span(file_id_);
+        lit.string_index = tail.symbol;
+        parts.push_back(mod_.add_expr(std::move(lit)));
+      } else {
+        diags_.error("P0015", peek().span(file_id_),
+                     "unterminated interpolated string literal");
+      }
+      Expr interp;
+      interp.kind = ExprKind::StringInterp;
+      interp.span = SourceSpan{file_id_, sp.begin, peek().offset};
+      interp.elements = std::move(parts);
+      return mod_.add_expr(std::move(interp));
+    }
     case TokenKind::Identifier: {
       advance();
       Expr e;

@@ -225,6 +225,14 @@ class FuncOwnershipChecker {
         }
         break;
       }
+      case ExprKind::Index:
+        check_expr(e.lhs, state, false);
+        check_expr(e.rhs, state, false);
+        break;
+      case ExprKind::ArrayLit:
+      case ExprKind::StringInterp:
+        for (ExprId el : e.elements) check_expr(el, state, false);
+        break;
       case ExprKind::Ternary:
         check_expr(e.lhs, state, false);
         {
@@ -396,10 +404,15 @@ class FuncOwnershipChecker {
         break;
       }
       case StmtKind::ForIn: {
-        if (s.init_expr != kInvalidExpr &&
-            mod_.exprs[s.init_expr].kind == ExprKind::Binary) {
-          check_expr(mod_.exprs[s.init_expr].lhs, state, false);
-          check_expr(mod_.exprs[s.init_expr].rhs, state, false);
+        if (s.init_expr != kInvalidExpr) {
+          if (mod_.exprs[s.init_expr].kind == ExprKind::Binary &&
+              (mod_.exprs[s.init_expr].binary_op == BinaryOp::RangeHalfOpen ||
+               mod_.exprs[s.init_expr].binary_op == BinaryOp::RangeClosed)) {
+            check_expr(mod_.exprs[s.init_expr].lhs, state, false);
+            check_expr(mod_.exprs[s.init_expr].rhs, state, false);
+          } else {
+            check_expr(s.init_expr, state, false);
+          }
         }
         StateMap body_state = state;
         TypeId elem_ty = sema_.stmt_var_types[sid];

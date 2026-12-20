@@ -212,3 +212,10 @@ echo "PASS zeroing weak reference cycle-breaking and private access control (-O0
 "$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/ergonomics_e2e.awl" -o "$TMP/erg_O2"
 "$TMP/erg_O2"
 echo "PASS optionals, ?., ??, ternary, guard, repeat-while, default params (-O0 and -O2)"
+
+# 18. ARC-managed [T] arrays, nested [[T]], for-in array, String +/==, string interpolation (-O0 and -O2)
+"$AWLC" -O0 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/arrays_strings_e2e.awl" -o "$TMP/arr_O0"
+"$TMP/arr_O0"
+"$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/arrays_strings_e2e.awl" -o "$TMP/arr_O2"
+"$TMP/arr_O2"
+echo "PASS ARC [T] arrays, indexing, for-in array, String +/==, and string interpolation (-O0 and -O2)"

@@ -58,8 +58,8 @@ TypeId TypeRegistry::intern_optional(TypeId inner) {
   ti.inner = inner;
   ti.is_noncopyable = inner_info.is_noncopyable;
   // Niche optimization: reference/pointer types use null as nil.
-  if (inner_info.kind == TypeKind::Class || inner_info.kind == TypeKind::ObjCId ||
-      inner_info.kind == TypeKind::RawPtr) {
+  if (inner_info.kind == TypeKind::Class || inner_info.kind == TypeKind::Array ||
+      inner_info.kind == TypeKind::ObjCId || inner_info.kind == TypeKind::RawPtr) {
     ti.size = 8;
     ti.align = 8;
   } else {
@@ -71,6 +71,20 @@ TypeId TypeRegistry::intern_optional(TypeId inner) {
   TypeId id = static_cast<TypeId>(types_.size());
   types_.push_back(std::move(ti));
   optional_cache_[inner] = id;
+  return id;
+}
+
+TypeId TypeRegistry::intern_array(TypeId elem) {
+  auto it = array_cache_.find(elem);
+  if (it != array_cache_.end()) return it->second;
+  TypeInfo ti;
+  ti.kind = TypeKind::Array;
+  ti.inner = elem;
+  ti.size = 8;
+  ti.align = 8;
+  TypeId id = static_cast<TypeId>(types_.size());
+  types_.push_back(std::move(ti));
+  array_cache_[elem] = id;
   return id;
 }
 
@@ -118,21 +132,25 @@ bool TypeRegistry::is_float(TypeId id) const {
 
 bool TypeRegistry::is_refcounted(TypeId id) const {
   if (id >= types_.size()) return false;
-  if (types_[id].kind == TypeKind::Class || types_[id].kind == TypeKind::ObjCId) {
+  if (types_[id].kind == TypeKind::Class || types_[id].kind == TypeKind::Array ||
+      types_[id].kind == TypeKind::ObjCId) {
     return true;
   }
   if (types_[id].kind == TypeKind::Optional && types_[id].inner < types_.size()) {
     TypeKind ik = types_[types_[id].inner].kind;
-    return ik == TypeKind::Class || ik == TypeKind::ObjCId;
+    return ik == TypeKind::Class || ik == TypeKind::Array || ik == TypeKind::ObjCId;
   }
   return false;
 }
 
 bool TypeRegistry::is_awl_refcounted(TypeId id) const {
   if (id >= types_.size()) return false;
-  if (types_[id].kind == TypeKind::Class) return true;
+  if (types_[id].kind == TypeKind::Class || types_[id].kind == TypeKind::Array) {
+    return true;
+  }
   if (types_[id].kind == TypeKind::Optional && types_[id].inner < types_.size()) {
-    return types_[types_[id].inner].kind == TypeKind::Class;
+    TypeKind ik = types_[types_[id].inner].kind;
+    return ik == TypeKind::Class || ik == TypeKind::Array;
   }
   return false;
 }
@@ -141,7 +159,8 @@ bool TypeRegistry::is_niche_optional(TypeId id) const {
   if (id >= types_.size() || types_[id].kind != TypeKind::Optional) return false;
   if (types_[id].inner >= types_.size()) return false;
   TypeKind ik = types_[types_[id].inner].kind;
-  return ik == TypeKind::Class || ik == TypeKind::ObjCId || ik == TypeKind::RawPtr;
+  return ik == TypeKind::Class || ik == TypeKind::Array ||
+         ik == TypeKind::ObjCId || ik == TypeKind::RawPtr;
 }
 
 bool TypeRegistry::is_noncopyable(TypeId id) const {
@@ -184,6 +203,9 @@ std::string TypeRegistry::format_type(TypeId id) const {
   const TypeInfo &ti = types_[id];
   if (ti.kind == TypeKind::Optional) {
     return format_type(ti.inner) + "?";
+  }
+  if (ti.kind == TypeKind::Array) {
+    return "[" + format_type(ti.inner) + "]";
   }
   if (ti.name != kInvalidSymbolId) {
     return std::string(interner_.str(ti.name));

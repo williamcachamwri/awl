@@ -1,0 +1,117 @@
+extern func awl_debug_live_objects() -> Int64
+
+class Box {
+  var id: Int64
+  init(id: Int64) {
+    self.id = id
+  }
+}
+
+func make_nums() -> [Int64] {
+  var a: [Int64] = [10, 20, 30]
+  a.append(40)
+  return a
+}
+
+func test_int_arrays() -> Bool {
+  var empty: [Int64] = []
+  if !empty.isEmpty || empty.count != 0 { return false }
+  empty.append(7)
+  if empty.isEmpty || empty.count != 1 || empty[0] != 7 { return false }
+  let popped = empty.pop()
+  if popped != 7 || !empty.isEmpty { return false }
+
+  var nums = make_nums()
+  if nums.count != 4 { return false }
+  nums[1] = 99
+  nums[2] += 5
+  if nums[0] != 10 || nums[1] != 99 || nums[2] != 35 || nums[3] != 40 { return false }
+
+  var sum: Int64 = 0
+  for x in nums {
+    if x == 99 { continue }
+    sum += x
+  }
+  if sum != 85 { return false }
+
+  var lit_sum: Int64 = 0
+  for v in [1, 2, 3, 4, 5] {
+    if v == 4 { break }
+    lit_sum += v
+  }
+  if lit_sum != 6 { return false }
+
+  var opt_arr: [Int64]? = nil
+  if opt_arr != nil { return false }
+  opt_arr = [5, 6]
+  if let oa = opt_arr {
+    if oa.count != 2 || oa[0] + oa[1] != 11 { return false }
+  } else {
+    return false
+  }
+  return true
+}
+
+func test_arc_arrays() -> Bool {
+  var boxes: [Box] = [Box(id: 1), Box(id: 2)]
+  boxes.append(Box(id: 3))
+  if boxes.count != 3 { return false }
+  // Overwrite releases old Box(1) and retains Box(10)
+  boxes[0] = Box(id: 10)
+  let last = boxes.pop()
+  if last.id != 3 { return false }
+
+  var total: Int64 = 0
+  for b in boxes {
+    total += b.id
+  }
+  if total != 12 { return false }
+
+  // Nested [[Int64]]: outer array holds ARC inner arrays.
+  var grid: [[Int64]] = [[1, 2], [3, 4, 5]]
+  grid[0].append(6)
+  if grid.count != 2 || grid[0].count != 3 || grid[1][2] != 5 { return false }
+  if grid[0][2] != 6 { return false }
+  return true
+}
+
+func test_strings_and_interp() -> Bool {
+  let empty = ""
+  if !empty.isEmpty || empty.byteCount != 0 { return false }
+  let hello = "Hello"
+  let world = "Awl"
+  let joined = hello + ", " + world + "!"
+  if joined != "Hello, Awl!" { return false }
+  if joined == "Hello" { return false }
+  if joined.byteCount != 11 || joined.isEmpty { return false }
+
+  let count: Int64 = 42
+  let ok = true
+  let nope = false
+  let msg = "User \(world): count=\(count + 1), ok=\(ok), nope=\(nope)"
+  if msg != "User Awl: count=43, ok=true, nope=false" { return false }
+
+  var words: [String] = ["alpha", "beta"]
+  words.append("gamma")
+  var acc = ""
+  for w in words {
+    acc = acc + w + "-"
+  }
+  if acc != "alpha-beta-gamma-" { return false }
+  return true
+}
+
+func live_count() -> Int64 {
+  unsafe {
+    return awl_debug_live_objects()
+  }
+}
+
+func main() -> Int32 {
+  let base = live_count()
+  if !test_int_arrays() { return 1 }
+  if !test_arc_arrays() { return 2 }
+  if !test_strings_and_interp() { return 3 }
+  if live_count() != base { return 4 }
+  return 0
+}

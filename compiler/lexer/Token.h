@@ -16,6 +16,7 @@ enum class TokenKind : uint8_t {
   IntLiteral,
   FloatLiteral,
   StringLiteral,
+  StringInterpPart,
 
   // Keywords - Declarations
   KwFunc,

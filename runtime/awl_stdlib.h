@@ -62,6 +62,26 @@ uint64_t awl_monotonic_ns(void);
 int32_t awl_file_write_cstr(const char *path, const char *content);
 int64_t awl_file_size(const char *path);
 
+// ---- Generic ARC-managed Dynamic Vector Backing for Awl `[T]` ---------------
+void *awl_vec_new(int64_t elem_size, int64_t initial_cap, int32_t elem_is_arc);
+int64_t awl_vec_count(const void *vec);
+void awl_vec_push(void *vec, const void *elem_ptr);
+void *awl_vec_elem_ptr(void *vec, int64_t index);
+void awl_vec_pop(void *vec, void *out_elem);
+
+// ---- Native Awl String Operations (16-byte ABI: { ptr, i64 len }) -----------
+typedef struct AwlString {
+  const char *ptr;
+  int64_t len;
+} AwlString;
+
+AwlString awl_str_concat(const char *a, int64_t alen, const char *b, int64_t blen);
+AwlString awl_str_from_i64(int64_t v);
+AwlString awl_str_from_u64(uint64_t v);
+AwlString awl_str_from_f64(double v);
+AwlString awl_str_from_bool(int32_t v);
+int32_t awl_str_eq(const char *a, int64_t alen, const char *b, int64_t blen);
+
 #ifdef __cplusplus
 }
 #endif

@@ -84,6 +84,15 @@ enum class IrOp : uint8_t {
   PrintFloat,
   PrintStr,
   StringPtr,
+  StringLen,
+  StrConcat,
+  StrFromVal,
+  StrEq,
+  ArrayNew,
+  ArrayCount,
+  ArrayPush,
+  ArrayElemPtr,
+  ArrayPop,
 
   ContractReq,
   ContractEns,
@@ -131,6 +140,12 @@ inline bool has_side_effects(IrOp op) {
     case IrOp::PrintInt:
     case IrOp::PrintFloat:
     case IrOp::PrintStr:
+    case IrOp::ArrayNew:
+    case IrOp::ArrayPush:
+    case IrOp::ArrayElemPtr:
+    case IrOp::ArrayPop:
+    case IrOp::StrConcat:
+    case IrOp::StrFromVal:
     case IrOp::ContractReq:
     case IrOp::ContractEns:
     case IrOp::AssertCheck:

@@ -163,6 +163,7 @@ class LlvmEmitter {
       case TypeKind::RawPtr:
       case TypeKind::ObjCId:
       case TypeKind::Class:
+      case TypeKind::Array:
         res = dib_->createPointerType(nullptr, 64);
         break;
       default: {
@@ -193,7 +194,8 @@ class LlvmEmitter {
       case TypeKind::String: return string_ty_;
       case TypeKind::RawPtr:
       case TypeKind::ObjCId:
-      case TypeKind::Class: return llvm::PointerType::getUnqual(ctx_);
+      case TypeKind::Class:
+      case TypeKind::Array: return llvm::PointerType::getUnqual(ctx_);
       case TypeKind::Optional:
         if (types_.is_niche_optional(tid)) {
           return llvm::PointerType::getUnqual(ctx_);
@@ -257,6 +259,30 @@ class LlvmEmitter {
         "awl_weak_load_strong", llvm::FunctionType::get(ptr_ty, {ptr_ty}, false));
     weak_destroy_fn_ = mod_.getOrInsertFunction(
         "awl_weak_destroy", llvm::FunctionType::get(void_ty, {ptr_ty}, false));
+    vec_new_fn_ = mod_.getOrInsertFunction(
+        "awl_vec_new", llvm::FunctionType::get(ptr_ty, {i64_ty, i64_ty, i32_ty}, false));
+    vec_count_fn_ = mod_.getOrInsertFunction(
+        "awl_vec_count", llvm::FunctionType::get(i64_ty, {ptr_ty}, false));
+    vec_push_fn_ = mod_.getOrInsertFunction(
+        "awl_vec_push", llvm::FunctionType::get(void_ty, {ptr_ty, ptr_ty}, false));
+    vec_elem_ptr_fn_ = mod_.getOrInsertFunction(
+        "awl_vec_elem_ptr", llvm::FunctionType::get(ptr_ty, {ptr_ty, i64_ty}, false));
+    vec_pop_fn_ = mod_.getOrInsertFunction(
+        "awl_vec_pop", llvm::FunctionType::get(void_ty, {ptr_ty, ptr_ty}, false));
+    str_concat_fn_ = mod_.getOrInsertFunction(
+        "awl_str_concat",
+        llvm::FunctionType::get(string_ty_, {ptr_ty, i64_ty, ptr_ty, i64_ty}, false));
+    str_from_i64_fn_ = mod_.getOrInsertFunction(
+        "awl_str_from_i64", llvm::FunctionType::get(string_ty_, {i64_ty}, false));
+    str_from_u64_fn_ = mod_.getOrInsertFunction(
+        "awl_str_from_u64", llvm::FunctionType::get(string_ty_, {i64_ty}, false));
+    str_from_f64_fn_ = mod_.getOrInsertFunction(
+        "awl_str_from_f64", llvm::FunctionType::get(string_ty_, {f64_ty}, false));
+    str_from_bool_fn_ = mod_.getOrInsertFunction(
+        "awl_str_from_bool", llvm::FunctionType::get(string_ty_, {i32_ty}, false));
+    str_eq_fn_ = mod_.getOrInsertFunction(
+        "awl_str_eq",
+        llvm::FunctionType::get(i32_ty, {ptr_ty, i64_ty, ptr_ty, i64_ty}, false));
   }
 
   void build_struct_types() {
@@ -1105,6 +1131,81 @@ class LlvmEmitter {
           case IrOp::StringPtr:
             res = builder_.CreateExtractValue(vals[inst.operands[0]], 0);
             break;
+          case IrOp::StringLen:
+            res = builder_.CreateExtractValue(vals[inst.operands[0]], 1);
+            break;
+          case IrOp::StrConcat: {
+            llvm::Value *s1 = vals[inst.operands[0]];
+            llvm::Value *s2 = vals[inst.operands[1]];
+            res = builder_.CreateCall(
+                str_concat_fn_,
+                {builder_.CreateExtractValue(s1, 0), builder_.CreateExtractValue(s1, 1),
+                 builder_.CreateExtractValue(s2, 0), builder_.CreateExtractValue(s2, 1)});
+            break;
+          }
+          case IrOp::StrFromVal: {
+            TypeId src_ty = fn.value_types[inst.operands[0]];
+            llvm::Value *v = vals[inst.operands[0]];
+            if (src_ty == types_.bool_ty()) {
+              llvm::Value *v32 = builder_.CreateZExt(v, llvm::Type::getInt32Ty(ctx_));
+              res = builder_.CreateCall(str_from_bool_fn_, {v32});
+            } else if (types_.is_float(src_ty)) {
+              llvm::Value *d = (v->getType()->isFloatTy())
+                                   ? builder_.CreateFPExt(v, llvm::Type::getDoubleTy(ctx_))
+                                   : v;
+              res = builder_.CreateCall(str_from_f64_fn_, {d});
+            } else if (types_.is_unsigned_int(src_ty)) {
+              llvm::Value *u64 = builder_.CreateZExtOrTrunc(v, llvm::Type::getInt64Ty(ctx_));
+              res = builder_.CreateCall(str_from_u64_fn_, {u64});
+            } else {
+              llvm::Value *s64 = builder_.CreateSExtOrTrunc(v, llvm::Type::getInt64Ty(ctx_));
+              res = builder_.CreateCall(str_from_i64_fn_, {s64});
+            }
+            break;
+          }
+          case IrOp::StrEq: {
+            llvm::Value *s1 = vals[inst.operands[0]];
+            llvm::Value *s2 = vals[inst.operands[1]];
+            llvm::Value *eq32 = builder_.CreateCall(
+                str_eq_fn_,
+                {builder_.CreateExtractValue(s1, 0), builder_.CreateExtractValue(s1, 1),
+                 builder_.CreateExtractValue(s2, 0), builder_.CreateExtractValue(s2, 1)});
+            res = builder_.CreateICmpNE(
+                eq32, llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 0));
+            break;
+          }
+          case IrOp::ArrayNew: {
+            llvm::Type *i64_ty = llvm::Type::getInt64Ty(ctx_);
+            llvm::Type *i32_ty = llvm::Type::getInt32Ty(ctx_);
+            res = builder_.CreateCall(
+                vec_new_fn_,
+                {llvm::ConstantInt::get(i64_ty, inst.aux_index), vals[inst.operands[0]],
+                 llvm::ConstantInt::get(i32_ty, static_cast<uint32_t>(inst.int_imm))});
+            break;
+          }
+          case IrOp::ArrayCount:
+            res = builder_.CreateCall(vec_count_fn_, {vals[inst.operands[0]]});
+            break;
+          case IrOp::ArrayPush: {
+            llvm::Type *ety = lower_type(inst.type);
+            llvm::IRBuilder<> eb(&lf->getEntryBlock(), lf->getEntryBlock().begin());
+            llvm::Value *tmp = eb.CreateAlloca(ety);
+            builder_.CreateStore(vals[inst.operands[1]], tmp);
+            builder_.CreateCall(vec_push_fn_, {vals[inst.operands[0]], tmp});
+            break;
+          }
+          case IrOp::ArrayElemPtr:
+            res = builder_.CreateCall(vec_elem_ptr_fn_,
+                                      {vals[inst.operands[0]], vals[inst.operands[1]]});
+            break;
+          case IrOp::ArrayPop: {
+            llvm::Type *ety = lower_type(inst.type);
+            llvm::IRBuilder<> eb(&lf->getEntryBlock(), lf->getEntryBlock().begin());
+            llvm::Value *tmp = eb.CreateAlloca(ety);
+            builder_.CreateCall(vec_pop_fn_, {vals[inst.operands[0]], tmp});
+            res = builder_.CreateLoad(ety, tmp);
+            break;
+          }
           case IrOp::AssertCheck: {
             llvm::BasicBlock *trap_bb = llvm::BasicBlock::Create(ctx_, "assert.fail", lf);
             llvm::BasicBlock *ok_bb = llvm::BasicBlock::Create(ctx_, "assert.ok", lf);
@@ -1241,6 +1342,17 @@ class LlvmEmitter {
   llvm::FunctionCallee weak_assign_fn_;
   llvm::FunctionCallee weak_load_fn_;
   llvm::FunctionCallee weak_destroy_fn_;
+  llvm::FunctionCallee vec_new_fn_;
+  llvm::FunctionCallee vec_count_fn_;
+  llvm::FunctionCallee vec_push_fn_;
+  llvm::FunctionCallee vec_elem_ptr_fn_;
+  llvm::FunctionCallee vec_pop_fn_;
+  llvm::FunctionCallee str_concat_fn_;
+  llvm::FunctionCallee str_from_i64_fn_;
+  llvm::FunctionCallee str_from_u64_fn_;
+  llvm::FunctionCallee str_from_f64_fn_;
+  llvm::FunctionCallee str_from_bool_fn_;
+  llvm::FunctionCallee str_eq_fn_;
   std::unordered_map<TypeId, llvm::StructType *> struct_tys_;
   std::unordered_map<TypeId, llvm::StructType *> class_tys_;
   std::unordered_map<TypeId, llvm::StructType *> enum_tys_;

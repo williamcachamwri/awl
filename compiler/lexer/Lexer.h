@@ -45,6 +45,7 @@ class Lexer {
   StringInterner &interner_;
   DiagnosticEngine &diags_;
   size_t pos_ = 0;
+  std::vector<int> interp_paren_depth_;
 };
 
 }  // namespace awl

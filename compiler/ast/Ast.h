@@ -103,6 +103,7 @@ enum class ExprKind : uint8_t {
   BoolLit,
   NilLit,
   StringLit,
+  StringInterp,
   Ident,
   Self,
   Unary,

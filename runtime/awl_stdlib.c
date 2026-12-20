@@ -1,5 +1,8 @@
 #include "awl_stdlib.h"
+#include "awl_runtime.h"
 
+#include <inttypes.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -454,4 +457,219 @@ int64_t awl_file_size(const char *path) {
   struct stat st;
   if (stat(path, &st) != 0) return -1;
   return (int64_t)st.st_size;
+}
+
+// ---- Generic ARC-managed Dynamic Vector Backing for Awl `[T]` ---------------
+
+typedef struct AwlVec {
+  awl_object_header hdr;
+  uint8_t *data;
+  int64_t count;
+  int64_t cap;
+  int64_t elem_size;
+  int32_t elem_is_arc;
+} AwlVec;
+
+static void awl_vec_deinit(void *raw) {
+  AwlVec *v = (AwlVec *)raw;
+  if (v->elem_is_arc && v->data && v->elem_size == (int64_t)sizeof(void *)) {
+    void **ptrs = (void **)v->data;
+    for (int64_t i = 0; i < v->count; ++i) {
+      if (ptrs[i]) awl_release(ptrs[i]);
+    }
+  }
+  free(v->data);
+  v->data = NULL;
+  v->count = 0;
+  v->cap = 0;
+}
+
+static const awl_type_descriptor kAwlVecDesc = {
+    "AwlArray",
+    (uint32_t)sizeof(AwlVec),
+    (uint32_t)_Alignof(AwlVec),
+    awl_vec_deinit,
+};
+
+static void awl_vec_reserve_internal(AwlVec *v, int64_t min_cap) {
+  if (min_cap <= v->cap) return;
+  int64_t new_cap = v->cap > 0 ? v->cap : 8;
+  while (new_cap < min_cap) {
+    if (__builtin_mul_overflow(new_cap, 2, &new_cap)) {
+      new_cap = min_cap;
+      break;
+    }
+  }
+  size_t bytes = 0;
+  if (__builtin_mul_overflow((size_t)new_cap, (size_t)v->elem_size, &bytes)) {
+    awl_stdlib_trap("vector byte size overflow");
+  }
+  uint8_t *nd = (uint8_t *)realloc(v->data, bytes);
+  if (nd == NULL) awl_stdlib_trap("out of memory growing [T] array");
+  v->data = nd;
+  v->cap = new_cap;
+}
+
+void *awl_vec_new(int64_t elem_size, int64_t initial_cap, int32_t elem_is_arc) {
+  if (elem_size <= 0 || initial_cap < 0) {
+    awl_stdlib_trap("invalid [T] array parameters");
+  }
+  AwlVec *v = (AwlVec *)awl_alloc_object(&kAwlVecDesc);
+  v->elem_size = elem_size;
+  v->elem_is_arc = elem_is_arc;
+  if (initial_cap > 0) {
+    awl_vec_reserve_internal(v, initial_cap);
+  }
+  return v;
+}
+
+int64_t awl_vec_count(const void *vec) {
+  if (vec == NULL) return 0;
+  return ((const AwlVec *)vec)->count;
+}
+
+void awl_vec_push(void *vec, const void *elem_ptr) {
+  if (vec == NULL || elem_ptr == NULL) awl_stdlib_trap("null [T] push");
+  AwlVec *v = (AwlVec *)vec;
+  int64_t next = 0;
+  if (__builtin_add_overflow(v->count, 1, &next)) {
+    awl_stdlib_trap("[T] array count overflow");
+  }
+  if (next > v->cap) {
+    awl_vec_reserve_internal(v, next);
+  }
+  uint8_t *dst = v->data + (size_t)v->count * (size_t)v->elem_size;
+  memcpy(dst, elem_ptr, (size_t)v->elem_size);
+  if (v->elem_is_arc && v->elem_size == (int64_t)sizeof(void *)) {
+    void *obj = *(void **)dst;
+    if (obj) awl_retain(obj);
+  }
+  v->count = next;
+}
+
+void *awl_vec_elem_ptr(void *vec, int64_t index) {
+  if (vec == NULL) awl_stdlib_trap("null [T] index");
+  AwlVec *v = (AwlVec *)vec;
+  if (index < 0 || index >= v->count) {
+    awl_stdlib_trap("[T] array index out of bounds");
+  }
+  return v->data + (size_t)index * (size_t)v->elem_size;
+}
+
+void awl_vec_pop(void *vec, void *out_elem) {
+  if (vec == NULL || out_elem == NULL) awl_stdlib_trap("null [T] pop");
+  AwlVec *v = (AwlVec *)vec;
+  if (v->count <= 0) {
+    awl_stdlib_trap("pop on empty [T] array");
+  }
+  v->count -= 1;
+  uint8_t *src = v->data + (size_t)v->count * (size_t)v->elem_size;
+  memcpy(out_elem, src, (size_t)v->elem_size);
+}
+
+// ---- Native Awl String Operations (thread-safe atexit-cleaned pool) ---------
+
+typedef struct AwlStrChunk {
+  struct AwlStrChunk *next;
+  char bytes[1];
+} AwlStrChunk;
+
+static pthread_mutex_t g_str_mu = PTHREAD_MUTEX_INITIALIZER;
+static AwlStrChunk *g_str_chunks = NULL;
+static int g_str_atexit_reg = 0;
+
+static void awl_str_pool_cleanup(void) {
+  pthread_mutex_lock(&g_str_mu);
+  AwlStrChunk *c = g_str_chunks;
+  g_str_chunks = NULL;
+  pthread_mutex_unlock(&g_str_mu);
+  while (c) {
+    AwlStrChunk *next = c->next;
+    free(c);
+    c = next;
+  }
+}
+
+static char *awl_str_alloc(size_t len) {
+  size_t total = 0;
+  if (__builtin_add_overflow(sizeof(AwlStrChunk), len, &total)) {
+    awl_stdlib_trap("string length overflow");
+  }
+  AwlStrChunk *c = (AwlStrChunk *)malloc(total);
+  if (!c) awl_stdlib_trap("out of memory allocating String");
+  pthread_mutex_lock(&g_str_mu);
+  if (!g_str_atexit_reg) {
+    g_str_atexit_reg = 1;
+    atexit(awl_str_pool_cleanup);
+  }
+  c->next = g_str_chunks;
+  g_str_chunks = c;
+  pthread_mutex_unlock(&g_str_mu);
+  c->bytes[len] = '\0';
+  return c->bytes;
+}
+
+AwlString awl_str_concat(const char *a, int64_t alen, const char *b, int64_t blen) {
+  if (alen < 0) alen = 0;
+  if (blen < 0) blen = 0;
+  int64_t total = 0;
+  if (__builtin_add_overflow(alen, blen, &total)) {
+    awl_stdlib_trap("string concatenation overflow");
+  }
+  char *buf = awl_str_alloc((size_t)total);
+  if (alen > 0 && a) memcpy(buf, a, (size_t)alen);
+  if (blen > 0 && b) memcpy(buf + alen, b, (size_t)blen);
+  AwlString out;
+  out.ptr = buf;
+  out.len = total;
+  return out;
+}
+
+AwlString awl_str_from_i64(int64_t v) {
+  char tmp[32];
+  int n = snprintf(tmp, sizeof(tmp), "%" PRId64, v);
+  if (n < 0) n = 0;
+  char *buf = awl_str_alloc((size_t)n);
+  memcpy(buf, tmp, (size_t)n);
+  AwlString out = {buf, (int64_t)n};
+  return out;
+}
+
+AwlString awl_str_from_u64(uint64_t v) {
+  char tmp[32];
+  int n = snprintf(tmp, sizeof(tmp), "%" PRIu64, v);
+  if (n < 0) n = 0;
+  char *buf = awl_str_alloc((size_t)n);
+  memcpy(buf, tmp, (size_t)n);
+  AwlString out = {buf, (int64_t)n};
+  return out;
+}
+
+AwlString awl_str_from_f64(double v) {
+  char tmp[64];
+  int n = snprintf(tmp, sizeof(tmp), "%.6g", v);
+  if (n < 0) n = 0;
+  char *buf = awl_str_alloc((size_t)n);
+  memcpy(buf, tmp, (size_t)n);
+  AwlString out = {buf, (int64_t)n};
+  return out;
+}
+
+AwlString awl_str_from_bool(int32_t v) {
+  AwlString out;
+  if (v != 0) {
+    out.ptr = "true";
+    out.len = 4;
+  } else {
+    out.ptr = "false";
+    out.len = 5;
+  }
+  return out;
+}
+
+int32_t awl_str_eq(const char *a, int64_t alen, const char *b, int64_t blen) {
+  if (alen != blen) return 0;
+  if (alen <= 0) return 1;
+  if (!a || !b) return 0;
+  return memcmp(a, b, (size_t)alen) == 0 ? 1 : 0;
 }

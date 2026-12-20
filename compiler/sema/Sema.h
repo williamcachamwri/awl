@@ -23,6 +23,8 @@ enum class CallTargetKind : uint8_t {
   BuiltinPrintStr,
   BuiltinCStr,
   BuiltinOld,
+  ArrayAppend,
+  ArrayPop,
 };
 
 struct ResolvedCall {

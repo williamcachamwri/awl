@@ -358,6 +358,11 @@ TypeId Sema::resolve_type_ref(TypeRefId ref, uint32_t depth) {
     return inner == types_.error_ty() ? types_.error_ty()
                                       : types_.intern_optional(inner);
   }
+  if (tr.kind == TypeRefKind::Array) {
+    TypeId elem = resolve_type_ref(tr.inner, depth + 1);
+    return elem == types_.error_ty() ? types_.error_ty()
+                                     : types_.intern_array(elem);
+  }
   if (tr.kind == TypeRefKind::Named) {
     auto gpit = type_param_env_.find(tr.name);
     if (gpit != type_param_env_.end()) return gpit->second;
@@ -801,6 +806,12 @@ bool Sema::check_lvalue_mutable(ExprId eid, SourceSpan span) {
     }
     return false;
   }
+  if (e.kind == ExprKind::Index) {
+    TypeId base_ty = res_.expr_types[e.lhs];
+    if (base_ty != types_.error_ty() && types_.info(base_ty).kind == TypeKind::Array) {
+      return true;
+    }
+  }
   diags_.error("S0010", span, "expression is not assignable");
   return false;
 }
@@ -1031,9 +1042,20 @@ void Sema::check_stmt(StmtId sid, bool &guarantees_return) {
           }
         }
         res_.expr_types[s.init_expr] = elem_ty;
+      } else if (s.init_expr != kInvalidExpr) {
+        TypeId seq_ty = synth_expr(s.init_expr);
+        if (seq_ty != types_.error_ty()) {
+          if (types_.info(seq_ty).kind == TypeKind::Array) {
+            elem_ty = types_.info(seq_ty).inner;
+          } else {
+            diags_.error("S0024", s.span,
+                         "'for ... in' requires an integer range or [T] array, found '" +
+                             types_.format_type(seq_ty) + "'");
+          }
+        }
       } else {
         diags_.error("S0024", s.span,
-                     "'for ... in' currently requires an integer range ('a..<b' or 'a...b')");
+                     "'for ... in' requires an integer range or [T] array");
       }
       res_.stmt_var_types[sid] = elem_ty;
       push_scope();
@@ -1377,6 +1399,14 @@ TypeId Sema::check_expr(ExprId eid, TypeId expected) {
     res_.expr_types[eid] = expected;
     return expected;
   }
+  if (e.kind == ExprKind::ArrayLit && types_.info(expected).kind == TypeKind::Array) {
+    TypeId elem_ty = types_.info(expected).inner;
+    for (ExprId el : e.elements) {
+      check_expr(el, elem_ty);
+    }
+    res_.expr_types[eid] = expected;
+    return expected;
+  }
 
   // Propagate expected numeric type into homogeneous binary expressions locally.
   if (e.kind == ExprKind::Binary) {
@@ -1582,6 +1612,36 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
 
     TypeId base_ty = synth_expr(callee.lhs);
     if (base_ty == types_.error_ty()) return types_.error_ty();
+    if (types_.info(base_ty).kind == TypeKind::Array) {
+      TypeId elem_ty = types_.info(base_ty).inner;
+      std::string_view mname = interner_.str(callee.ident);
+      if (mname == "append") {
+        if (e.call_args.size() != 1) {
+          diags_.error("S0019", e.span, "array.append expects 1 argument");
+          return types_.error_ty();
+        }
+        check_expr(e.call_args[0].value, elem_ty);
+        ResolvedCall rc;
+        rc.kind = CallTargetKind::ArrayAppend;
+        rc.target_type = base_ty;
+        rc.receiver = callee.lhs;
+        rc.ordered_args.push_back(e.call_args[0].value);
+        res_.calls[eid] = std::move(rc);
+        return types_.void_ty();
+      }
+      if (mname == "pop") {
+        if (!e.call_args.empty()) {
+          diags_.error("S0019", e.span, "array.pop expects 0 arguments");
+          return types_.error_ty();
+        }
+        ResolvedCall rc;
+        rc.kind = CallTargetKind::ArrayPop;
+        rc.target_type = base_ty;
+        rc.receiver = callee.lhs;
+        res_.calls[eid] = std::move(rc);
+        return elem_ty;
+      }
+    }
     auto mit = res_.methods.find(base_ty);
     if (mit != res_.methods.end()) {
       auto fn_it = mit->second.find(callee.ident);
@@ -1899,6 +1959,19 @@ TypeId Sema::synth_expr(ExprId eid) {
     case ExprKind::StringLit:
       result = types_.string_ty();
       break;
+    case ExprKind::StringInterp: {
+      for (ExprId part : e.elements) {
+        TypeId pt = synth_expr(part);
+        if (pt != types_.error_ty() && pt != types_.string_ty() &&
+            !types_.is_numeric(pt) && pt != types_.bool_ty()) {
+          diags_.error("S0018", mod_.exprs[part].span,
+                       "string interpolation does not yet support type '" +
+                           types_.format_type(pt) + "'");
+        }
+      }
+      result = types_.string_ty();
+      break;
+    }
     case ExprKind::NilLit:
       diags_.error("S0018", e.span, "'nil' requires an explicit optional type context");
       result = types_.error_ty();
@@ -2034,6 +2107,19 @@ TypeId Sema::synth_expr(ExprId eid) {
           }
           break;
         case BinaryOp::Add:
+          if (lt == types_.string_ty()) {
+            result = types_.string_ty();
+            break;
+          }
+          if (!types_.is_numeric(lt)) {
+            diags_.error("S0017", e.span,
+                         "arithmetic operator requires numeric operands, found '" +
+                             types_.format_type(lt) + "'");
+            result = types_.error_ty();
+          } else {
+            result = lt;
+          }
+          break;
         case BinaryOp::Sub:
         case BinaryOp::Mul:
         case BinaryOp::Div:
@@ -2105,6 +2191,28 @@ TypeId Sema::synth_expr(ExprId eid) {
       TypeId base_ty = synth_expr(e.lhs);
       if (base_ty == types_.error_ty()) break;
       const TypeInfo &ti = types_.info(base_ty);
+      if (ti.kind == TypeKind::Array) {
+        std::string_view mname = interner_.str(e.ident);
+        if (mname == "count") {
+          result = types_.i64_ty();
+          break;
+        }
+        if (mname == "isEmpty") {
+          result = types_.bool_ty();
+          break;
+        }
+      }
+      if (ti.kind == TypeKind::String) {
+        std::string_view mname = interner_.str(e.ident);
+        if (mname == "byteCount") {
+          result = types_.i64_ty();
+          break;
+        }
+        if (mname == "isEmpty") {
+          result = types_.bool_ty();
+          break;
+        }
+      }
       if (ti.kind != TypeKind::Struct && ti.kind != TypeKind::Class) {
         diags_.error("S0019", e.span,
                      "type '" + types_.format_type(base_ty) +
@@ -2204,11 +2312,36 @@ TypeId Sema::synth_expr(ExprId eid) {
       }
       break;
     }
-    case ExprKind::Index:
-    case ExprKind::ArrayLit:
-      diags_.error("S0024", e.span, "expression form not yet lowered in current milestone");
-      result = types_.error_ty();
+    case ExprKind::Index: {
+      TypeId base_ty = synth_expr(e.lhs);
+      check_expr(e.rhs, types_.i64_ty());
+      if (base_ty == types_.error_ty()) {
+        result = types_.error_ty();
+      } else if (types_.info(base_ty).kind != TypeKind::Array) {
+        diags_.error("S0019", e.span,
+                     "subscripting requires an array type, found '" +
+                         types_.format_type(base_ty) + "'");
+        result = types_.error_ty();
+      } else {
+        result = types_.info(base_ty).inner;
+      }
       break;
+    }
+    case ExprKind::ArrayLit: {
+      if (e.elements.empty()) {
+        diags_.error("S0018", e.span,
+                     "empty array literal '[]' requires an explicit type annotation");
+        result = types_.error_ty();
+      } else {
+        TypeId elem_ty = synth_expr(e.elements[0]);
+        for (size_t i = 1; i < e.elements.size(); ++i) {
+          check_expr(e.elements[i], elem_ty);
+        }
+        result = (elem_ty == types_.error_ty()) ? types_.error_ty()
+                                                : types_.intern_array(elem_ty);
+      }
+      break;
+    }
   }
 
   res_.expr_types[eid] = result;

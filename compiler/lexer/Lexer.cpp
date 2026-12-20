@@ -12,6 +12,7 @@ std::string_view token_kind_name(TokenKind kind) {
     case TokenKind::IntLiteral: return "int_literal";
     case TokenKind::FloatLiteral: return "float_literal";
     case TokenKind::StringLiteral: return "string_literal";
+    case TokenKind::StringInterpPart: return "string_interp_part";
     case TokenKind::KwFunc: return "func";
     case TokenKind::KwLet: return "let";
     case TokenKind::KwVar: return "var";
@@ -471,6 +472,19 @@ Token Lexer::lex_string(uint32_t start, uint8_t flags,
         case '\\': decoded.push_back('\\'); break;
         case '"': decoded.push_back('"'); break;
         case '0': decoded.push_back('\0'); break;
+        case '(': {
+          if (interp_paren_depth_.size() >= 32) {
+            diags_.error("L0007", SourceSpan{file_id_, start, static_cast<uint32_t>(pos_)},
+                         "string interpolation nesting exceeds limit of 32");
+            ok = false;
+            break;
+          }
+          interp_paren_depth_.push_back(0);
+          uint32_t idx = static_cast<uint32_t>(string_literals.size());
+          string_literals.push_back(std::move(decoded));
+          return Token{TokenKind::StringInterpPart, flags, 0, start,
+                       static_cast<uint32_t>(pos_ - start), idx};
+        }
         case 'u': {
           if (!match('{')) {
             diags_.error("L0007", SourceSpan{file_id_, static_cast<uint32_t>(pos_ - 2), static_cast<uint32_t>(pos_)},
@@ -560,8 +574,21 @@ LexResult Lexer::lex_all() {
     };
 
     switch (c) {
-      case '(': emit(TokenKind::LParen); break;
-      case ')': emit(TokenKind::RParen); break;
+      case '(':
+        if (!interp_paren_depth_.empty()) ++interp_paren_depth_.back();
+        emit(TokenKind::LParen);
+        break;
+      case ')':
+        if (!interp_paren_depth_.empty()) {
+          if (interp_paren_depth_.back() == 0) {
+            interp_paren_depth_.pop_back();
+            res.tokens.push_back(lex_string(start, flags, res.string_literals));
+            break;
+          }
+          --interp_paren_depth_.back();
+        }
+        emit(TokenKind::RParen);
+        break;
       case '{': emit(TokenKind::LBrace); break;
       case '}': emit(TokenKind::RBrace); break;
       case '[': emit(TokenKind::LBracket); break;

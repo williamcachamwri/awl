@@ -261,7 +261,8 @@ bool contract_arc_function(IrFunction &fn, const TypeRegistry &types,
             cur.op == IrOp::CallExtern || cur.op == IrOp::CallThrowing ||
             cur.op == IrOp::AssertCheck || cur.op == IrOp::AssertMainActor ||
             cur.op == IrOp::WeakStore || cur.op == IrOp::WeakLoad ||
-            cur.op == IrOp::WeakDestroy ||
+            cur.op == IrOp::WeakDestroy || cur.op == IrOp::ArrayNew ||
+            cur.op == IrOp::ArrayPush || cur.op == IrOp::ArrayPop ||
             (cur.op == IrOp::Store && types.is_awl_refcounted(cur.type))) {
           break;
         }

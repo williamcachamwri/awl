@@ -72,6 +72,15 @@ const char *op_name(IrOp op) {
     case IrOp::PrintFloat: return "print_float";
     case IrOp::PrintStr: return "print_str";
     case IrOp::StringPtr: return "string_ptr";
+    case IrOp::StringLen: return "string_len";
+    case IrOp::StrConcat: return "str_concat";
+    case IrOp::StrFromVal: return "str_from_val";
+    case IrOp::StrEq: return "str_eq";
+    case IrOp::ArrayNew: return "array_new";
+    case IrOp::ArrayCount: return "array_count";
+    case IrOp::ArrayPush: return "array_push";
+    case IrOp::ArrayElemPtr: return "array_elem_ptr";
+    case IrOp::ArrayPop: return "array_pop";
     case IrOp::ContractReq: return "contract_req";
     case IrOp::ContractEns: return "contract_ens";
     case IrOp::AssertCheck: return "assert_check";
@@ -702,6 +711,21 @@ class IrLowerer {
       emit(std::move(fp));
       return res;
     }
+    if (e.kind == ExprKind::Index) {
+      ValueId arr = lower_expr(e.lhs);
+      ValueId idx = lower_expr(e.rhs);
+      if (arr == kInvalidValue || idx == kInvalidValue) return kInvalidValue;
+      TypeId elem_ty = (*cur_expr_types_)[eid];
+      ValueId res = fn_->new_value(elem_ty);
+      IrInst ep;
+      ep.op = IrOp::ArrayElemPtr;
+      ep.result = res;
+      ep.type = elem_ty;
+      ep.operands = {arr, idx};
+      ep.span = e.span;
+      emit(std::move(ep));
+      return res;
+    }
     return kInvalidValue;
   }
 
@@ -769,6 +793,7 @@ class IrLowerer {
 
     // Expressions whose lower_expr already yields a +1 temp registered in stmt_temps_
     if (e.kind == ExprKind::Ternary || e.kind == ExprKind::OptionalMember ||
+        e.kind == ExprKind::ArrayLit ||
         (e.kind == ExprKind::Binary && e.binary_op == BinaryOp::Coalesce)) {
       ValueId v = lower_expr(eid);
       if (!stmt_temps_.empty() && stmt_temps_.back().first == v) {
@@ -1377,6 +1402,205 @@ class IrLowerer {
         break;
       }
       case StmtKind::ForIn: {
+        TypeId seq_ty = (*cur_expr_types_)[s.init_expr];
+        if (types_.info(seq_ty).kind == TypeKind::Array) {
+          TypeId elem_ty = (*cur_stmt_var_types_)[sid];
+          push_scope();  // Outer scope keeps owned array alive across loop iterations.
+          ValueId arr_v = lower_owned_expr(s.init_expr, seq_ty);
+          flush_stmt_temps(s.span);
+
+          ValueId arr_slot = fn_->new_value(seq_ty);
+          IrInst aalloc;
+          aalloc.op = IrOp::Alloca;
+          aalloc.result = arr_slot;
+          aalloc.type = seq_ty;
+          aalloc.span = s.span;
+          emit(std::move(aalloc));
+
+          IrInst ast;
+          ast.op = IrOp::Store;
+          ast.type = seq_ty;
+          ast.operands = {arr_slot, arr_v};
+          ast.span = s.span;
+          emit(std::move(ast));
+          scopes_.back().owned_arc_slots.push_back(LocalSlot{arr_slot, seq_ty, false, true, false});
+
+          ValueId idx_slot = fn_->new_value(types_.i64_ty());
+          IrInst ialloc;
+          ialloc.op = IrOp::Alloca;
+          ialloc.result = idx_slot;
+          ialloc.type = types_.i64_ty();
+          ialloc.span = s.span;
+          emit(std::move(ialloc));
+
+          ValueId zero = fn_->new_value(types_.i64_ty());
+          IrInst cz;
+          cz.op = IrOp::ConstInt;
+          cz.result = zero;
+          cz.type = types_.i64_ty();
+          cz.int_imm = 0;
+          cz.span = s.span;
+          emit(std::move(cz));
+
+          IrInst ist;
+          ist.op = IrOp::Store;
+          ist.type = types_.i64_ty();
+          ist.operands = {idx_slot, zero};
+          ist.span = s.span;
+          emit(std::move(ist));
+
+          BlockId hdr_bb = fn_->new_block("forarr_hdr");
+          BlockId body_bb = fn_->new_block("forarr_body");
+          BlockId step_bb = fn_->new_block("forarr_step");
+          BlockId exit_bb = fn_->new_block("forarr_exit");
+
+          IrInst enter;
+          enter.op = IrOp::Br;
+          enter.type = types_.void_ty();
+          enter.target_bb = hdr_bb;
+          enter.span = s.span;
+          emit(std::move(enter));
+
+          cur_bb_ = hdr_bb;
+          ValueId cur_idx = fn_->new_value(types_.i64_ty());
+          IrInst ild;
+          ild.op = IrOp::Load;
+          ild.result = cur_idx;
+          ild.type = types_.i64_ty();
+          ild.operands = {idx_slot};
+          ild.span = s.span;
+          emit(std::move(ild));
+
+          ValueId cnt = fn_->new_value(types_.i64_ty());
+          IrInst ac;
+          ac.op = IrOp::ArrayCount;
+          ac.result = cnt;
+          ac.type = types_.i64_ty();
+          ac.operands = {arr_v};
+          ac.span = s.span;
+          emit(std::move(ac));
+
+          ValueId ok = fn_->new_value(types_.bool_ty());
+          IrInst cmp;
+          cmp.op = IrOp::CmpLt;
+          cmp.result = ok;
+          cmp.type = types_.bool_ty();
+          cmp.operands = {cur_idx, cnt};
+          cmp.span = s.span;
+          emit(std::move(cmp));
+
+          IrInst cbr;
+          cbr.op = IrOp::CondBr;
+          cbr.type = types_.void_ty();
+          cbr.operands = {ok};
+          cbr.target_bb = body_bb;
+          cbr.else_bb = exit_bb;
+          cbr.span = s.span;
+          emit(std::move(cbr));
+
+          cur_bb_ = body_bb;
+          size_t loop_depth = scopes_.size();
+          push_scope();
+          if (interner_.str(s.var_name) != "_") {
+            ValueId ep = fn_->new_value(elem_ty);
+            IrInst gep;
+            gep.op = IrOp::ArrayElemPtr;
+            gep.result = ep;
+            gep.type = elem_ty;
+            gep.operands = {arr_v, cur_idx};
+            gep.span = s.span;
+            emit(std::move(gep));
+
+            ValueId ev = fn_->new_value(elem_ty);
+            IrInst eld;
+            eld.op = IrOp::Load;
+            eld.result = ev;
+            eld.type = elem_ty;
+            eld.operands = {ep};
+            eld.span = s.span;
+            emit(std::move(eld));
+
+            bool owned = is_arc(elem_ty);
+            if (owned) emit_retain(ev, elem_ty, s.span);
+
+            ValueId vslot = fn_->new_value(elem_ty);
+            IrInst va;
+            va.op = IrOp::Alloca;
+            va.result = vslot;
+            va.type = elem_ty;
+            va.span = s.span;
+            emit(std::move(va));
+
+            IrInst vst;
+            vst.op = IrOp::Store;
+            vst.type = elem_ty;
+            vst.operands = {vslot, ev};
+            vst.span = s.span;
+            emit(std::move(vst));
+
+            LocalSlot ls{vslot, elem_ty, false, owned, false};
+            scopes_.back().locals[s.var_name] = ls;
+            if (owned) scopes_.back().owned_arc_slots.push_back(ls);
+          }
+          loops_.push_back(LoopTargets{step_bb, exit_bb, loop_depth});
+          lower_stmt(s.then_body);
+          loops_.pop_back();
+          pop_scope(s.span);
+          if (!cur_terminated()) {
+            IrInst br;
+            br.op = IrOp::Br;
+            br.type = types_.void_ty();
+            br.target_bb = step_bb;
+            br.span = s.span;
+            emit(std::move(br));
+          }
+
+          cur_bb_ = step_bb;
+          ValueId cur2 = fn_->new_value(types_.i64_ty());
+          IrInst ld2;
+          ld2.op = IrOp::Load;
+          ld2.result = cur2;
+          ld2.type = types_.i64_ty();
+          ld2.operands = {idx_slot};
+          ld2.span = s.span;
+          emit(std::move(ld2));
+
+          ValueId one = fn_->new_value(types_.i64_ty());
+          IrInst c1;
+          c1.op = IrOp::ConstInt;
+          c1.result = one;
+          c1.type = types_.i64_ty();
+          c1.int_imm = 1;
+          c1.span = s.span;
+          emit(std::move(c1));
+
+          ValueId nxt = fn_->new_value(types_.i64_ty());
+          IrInst inc;
+          inc.op = IrOp::AddWrap;
+          inc.result = nxt;
+          inc.type = types_.i64_ty();
+          inc.operands = {cur2, one};
+          inc.span = s.span;
+          emit(std::move(inc));
+
+          IrInst st_nxt;
+          st_nxt.op = IrOp::Store;
+          st_nxt.type = types_.i64_ty();
+          st_nxt.operands = {idx_slot, nxt};
+          st_nxt.span = s.span;
+          emit(std::move(st_nxt));
+
+          IrInst back;
+          back.op = IrOp::Br;
+          back.type = types_.void_ty();
+          back.target_bb = hdr_bb;
+          back.span = s.span;
+          emit(std::move(back));
+
+          cur_bb_ = exit_bb;
+          pop_scope(s.span);
+          break;
+        }
         const Expr &rng = mod_.exprs[s.init_expr];
         bool is_closed = (rng.binary_op == BinaryOp::RangeClosed);
         TypeId elem_ty = (*cur_stmt_var_types_)[sid];
@@ -2152,6 +2376,31 @@ class IrLowerer {
       emit(std::move(pi));
       return kInvalidValue;
     }
+    if (rc.kind == CallTargetKind::ArrayAppend) {
+      TypeId elem_ty = types_.info(rc.target_type).inner;
+      ValueId arr = lower_expr(rc.receiver);
+      TypeId arg_ty = (*cur_expr_types_)[rc.ordered_args[0]];
+      ValueId val = coerce_niche(lower_expr(rc.ordered_args[0]), arg_ty, elem_ty, e.span);
+      IrInst ap;
+      ap.op = IrOp::ArrayPush;
+      ap.type = elem_ty;
+      ap.operands = {arr, val};
+      ap.span = e.span;
+      emit(std::move(ap));
+      return kInvalidValue;
+    }
+    if (rc.kind == CallTargetKind::ArrayPop) {
+      ValueId arr = lower_expr(rc.receiver);
+      ValueId r = fn_->new_value(ty);
+      IrInst ap;
+      ap.op = IrOp::ArrayPop;
+      ap.result = r;
+      ap.type = ty;
+      ap.operands = {arr};
+      ap.span = e.span;
+      emit(std::move(ap));
+      return r;
+    }
     if (rc.kind == CallTargetKind::StructCtor) {
       std::vector<ValueId> vals;
       for (ExprId a : rc.ordered_args) vals.push_back(lower_expr(a));
@@ -2610,6 +2859,41 @@ class IrLowerer {
         rv = coerce_niche(rv, rty, lty, e.span);
         lv = coerce_niche(lv, lty, rty, e.span);
 
+        if (lty == types_.string_ty() && e.binary_op == BinaryOp::Add) {
+          ValueId r = fn_->new_value(types_.string_ty());
+          IrInst sc;
+          sc.op = IrOp::StrConcat;
+          sc.result = r;
+          sc.type = types_.string_ty();
+          sc.operands = {lv, rv};
+          sc.span = e.span;
+          emit(std::move(sc));
+          return r;
+        }
+        if (lty == types_.string_ty() &&
+            (e.binary_op == BinaryOp::Eq || e.binary_op == BinaryOp::Ne)) {
+          ValueId eq = fn_->new_value(types_.bool_ty());
+          IrInst se;
+          se.op = IrOp::StrEq;
+          se.result = eq;
+          se.type = types_.bool_ty();
+          se.operands = {lv, rv};
+          se.span = e.span;
+          emit(std::move(se));
+          if (e.binary_op == BinaryOp::Ne) {
+            ValueId ne = fn_->new_value(types_.bool_ty());
+            IrInst nt;
+            nt.op = IrOp::LogNot;
+            nt.result = ne;
+            nt.type = types_.bool_ty();
+            nt.operands = {eq};
+            nt.span = e.span;
+            emit(std::move(nt));
+            return ne;
+          }
+          return eq;
+        }
+
         bool is_flt = types_.is_float(lty);
         IrOp op = IrOp::AddChecked;
         switch (e.binary_op) {
@@ -2661,6 +2945,71 @@ class IrLowerer {
           ci.span = e.span;
           emit(std::move(ci));
           return r;
+        }
+        TypeId base_ty_pre = (*cur_expr_types_)[e.lhs];
+        if (types_.info(base_ty_pre).kind == TypeKind::Array) {
+          ValueId base = lower_expr(e.lhs);
+          std::string_view mname = interner_.str(e.ident);
+          ValueId cnt = fn_->new_value(types_.i64_ty());
+          IrInst ac;
+          ac.op = IrOp::ArrayCount;
+          ac.result = cnt;
+          ac.type = types_.i64_ty();
+          ac.operands = {base};
+          ac.span = e.span;
+          emit(std::move(ac));
+          if (mname == "isEmpty") {
+            ValueId z = fn_->new_value(types_.i64_ty());
+            IrInst cz;
+            cz.op = IrOp::ConstInt;
+            cz.result = z;
+            cz.type = types_.i64_ty();
+            cz.int_imm = 0;
+            cz.span = e.span;
+            emit(std::move(cz));
+            ValueId eq = fn_->new_value(types_.bool_ty());
+            IrInst cmp;
+            cmp.op = IrOp::CmpEq;
+            cmp.result = eq;
+            cmp.type = types_.bool_ty();
+            cmp.operands = {cnt, z};
+            cmp.span = e.span;
+            emit(std::move(cmp));
+            return eq;
+          }
+          return cnt;
+        }
+        if (types_.info(base_ty_pre).kind == TypeKind::String) {
+          ValueId base = lower_expr(e.lhs);
+          std::string_view mname = interner_.str(e.ident);
+          ValueId len = fn_->new_value(types_.i64_ty());
+          IrInst sl;
+          sl.op = IrOp::StringLen;
+          sl.result = len;
+          sl.type = types_.i64_ty();
+          sl.operands = {base};
+          sl.span = e.span;
+          emit(std::move(sl));
+          if (mname == "isEmpty") {
+            ValueId z = fn_->new_value(types_.i64_ty());
+            IrInst cz;
+            cz.op = IrOp::ConstInt;
+            cz.result = z;
+            cz.type = types_.i64_ty();
+            cz.int_imm = 0;
+            cz.span = e.span;
+            emit(std::move(cz));
+            ValueId eq = fn_->new_value(types_.bool_ty());
+            IrInst cmp;
+            cmp.op = IrOp::CmpEq;
+            cmp.result = eq;
+            cmp.type = types_.bool_ty();
+            cmp.operands = {len, z};
+            cmp.span = e.span;
+            emit(std::move(cmp));
+            return eq;
+          }
+          return len;
         }
         auto fit = (*cur_member_field_idx_).find(eid);
         if (fit == (*cur_member_field_idx_).end()) return kInvalidValue;
@@ -2915,6 +3264,96 @@ class IrLowerer {
           // Rvalue ARC result in non-owning context must be released at stmt end.
           stmt_temps_.push_back({r, ty});
         }
+        return r;
+      }
+      case ExprKind::StringInterp: {
+        ValueId acc = kInvalidValue;
+        for (ExprId part : e.elements) {
+          TypeId pt = (*cur_expr_types_)[part];
+          ValueId pv = lower_expr(part);
+          if (pt != types_.string_ty()) {
+            ValueId sv = fn_->new_value(types_.string_ty());
+            IrInst sfv;
+            sfv.op = IrOp::StrFromVal;
+            sfv.result = sv;
+            sfv.type = types_.string_ty();
+            sfv.operands = {pv};
+            sfv.span = mod_.exprs[part].span;
+            emit(std::move(sfv));
+            pv = sv;
+          }
+          if (acc == kInvalidValue) {
+            acc = pv;
+          } else {
+            ValueId nxt = fn_->new_value(types_.string_ty());
+            IrInst sc;
+            sc.op = IrOp::StrConcat;
+            sc.result = nxt;
+            sc.type = types_.string_ty();
+            sc.operands = {acc, pv};
+            sc.span = e.span;
+            emit(std::move(sc));
+            acc = nxt;
+          }
+        }
+        return acc;
+      }
+      case ExprKind::ArrayLit: {
+        TypeId elem_ty = types_.info(ty).inner;
+        uint32_t elem_sz = std::max<uint32_t>(1u, types_.info(elem_ty).size);
+        ValueId cap = fn_->new_value(types_.i64_ty());
+        IrInst ci;
+        ci.op = IrOp::ConstInt;
+        ci.result = cap;
+        ci.type = types_.i64_ty();
+        ci.int_imm = static_cast<uint64_t>(e.elements.size());
+        ci.span = e.span;
+        emit(std::move(ci));
+
+        ValueId arr = fn_->new_value(ty);
+        IrInst an;
+        an.op = IrOp::ArrayNew;
+        an.result = arr;
+        an.type = ty;
+        an.aux_index = elem_sz;
+        an.int_imm = is_arc(elem_ty) ? 1u : 0u;
+        an.operands = {cap};
+        an.span = e.span;
+        emit(std::move(an));
+
+        for (ExprId el : e.elements) {
+          TypeId el_ty = (*cur_expr_types_)[el];
+          ValueId ev = coerce_niche(lower_expr(el), el_ty, elem_ty, mod_.exprs[el].span);
+          IrInst ap;
+          ap.op = IrOp::ArrayPush;
+          ap.type = elem_ty;
+          ap.operands = {arr, ev};
+          ap.span = mod_.exprs[el].span;
+          emit(std::move(ap));
+        }
+        stmt_temps_.push_back({arr, ty});
+        return arr;
+      }
+      case ExprKind::Index: {
+        ValueId arr = lower_expr(e.lhs);
+        ValueId idx = lower_expr(e.rhs);
+        ValueId ep = fn_->new_value(ty);
+        IrInst gep;
+        gep.op = IrOp::ArrayElemPtr;
+        gep.result = ep;
+        gep.type = ty;
+        gep.operands = {arr, idx};
+        gep.span = e.span;
+        emit(std::move(gep));
+
+        ValueId r = fn_->new_value(ty);
+        IrInst ld;
+        ld.op = IrOp::Load;
+        ld.result = r;
+        ld.type = ty;
+        ld.operands = {ep};
+        ld.span = e.span;
+        emit(std::move(ld));
         return r;
       }
       default:
