@@ -166,6 +166,12 @@ DeclId Parser::parse_top_level_decl() {
           a.arg_string = mod_.string_literals[s.symbol];
           if (sv == "export") export_name = a.arg_string;
         }
+      } else if (check(TokenKind::Identifier)) {
+        Token id_tok = advance();
+        a.arg_string = std::string(interner_.str(id_tok.symbol));
+        if (sv == "inline" && a.arg_string == "never") {
+          flags |= static_cast<uint32_t>(DeclFlags::NoInline);
+        }
       }
       expect(TokenKind::RParen, "')'");
     }
@@ -194,6 +200,7 @@ DeclId Parser::parse_top_level_decl() {
   switch (peek().kind) {
     case TokenKind::KwFunc:
     case TokenKind::KwInit:
+    case TokenKind::KwDeinit:
       id = parse_func_decl(flags, std::move(attrs), start);
       break;
     case TokenKind::KwStruct:
@@ -288,16 +295,21 @@ std::vector<Param> Parser::parse_param_list() {
 DeclId Parser::parse_func_decl(uint32_t flags, std::vector<Attribute> attrs,
                                SourceSpan start) {
   bool is_init = match(TokenKind::KwInit);
-  if (!is_init) expect(TokenKind::KwFunc, "'func'");
+  bool is_deinit = !is_init && match(TokenKind::KwDeinit);
+  if (!is_init && !is_deinit) expect(TokenKind::KwFunc, "'func'");
 
   Decl d;
   d.kind = DeclKind::Func;
   d.flags = flags;
+  if (is_init) d.flags |= static_cast<uint32_t>(DeclFlags::Init);
+  if (is_deinit) d.flags |= static_cast<uint32_t>(DeclFlags::Deinit);
   d.attributes = std::move(attrs);
   d.span = start;
 
   if (is_init) {
     d.name = interner_.intern("init");
+  } else if (is_deinit) {
+    d.name = interner_.intern("deinit");
   } else if (check(TokenKind::Identifier)) {
     d.name = advance().symbol;
   } else {
@@ -305,8 +317,10 @@ DeclId Parser::parse_func_decl(uint32_t flags, std::vector<Attribute> attrs,
     return kInvalidDecl;
   }
 
-  d.generic_params = parse_generic_params();
-  d.params = parse_param_list();
+  if (!is_deinit) {
+    d.generic_params = parse_generic_params();
+    d.params = parse_param_list();
+  }
 
   if (match(TokenKind::KwAsync)) {
     d.flags |= static_cast<uint32_t>(DeclFlags::Async);
@@ -601,7 +615,20 @@ StmtId Parser::parse_if_stmt() {
   Stmt s;
   s.kind = StmtKind::If;
   s.span = start;
-  s.cond = parse_expr();
+  if (check(TokenKind::KwLet) || check(TokenKind::KwVar)) {
+    s.is_mutable = match(TokenKind::KwVar);
+    if (!s.is_mutable) advance();  // let
+    if (!check(TokenKind::Identifier)) {
+      diags_.error("P0014", peek().span(file_id_),
+                   "expected binding name in 'if let'");
+      return kInvalidStmt;
+    }
+    s.var_name = advance().symbol;
+    expect(TokenKind::Equal, "'='");
+    s.init_expr = parse_expr();
+  } else {
+    s.cond = parse_expr();
+  }
   s.then_body = parse_block();
   if (match(TokenKind::KwElse)) {
     if (check(TokenKind::KwIf)) s.else_body = parse_if_stmt();
@@ -616,7 +643,20 @@ StmtId Parser::parse_while_stmt() {
   Stmt s;
   s.kind = StmtKind::While;
   s.span = start;
-  s.cond = parse_expr();
+  if (check(TokenKind::KwLet) || check(TokenKind::KwVar)) {
+    s.is_mutable = match(TokenKind::KwVar);
+    if (!s.is_mutable) advance();  // let
+    if (!check(TokenKind::Identifier)) {
+      diags_.error("P0014", peek().span(file_id_),
+                   "expected binding name in 'while let'");
+      return kInvalidStmt;
+    }
+    s.var_name = advance().symbol;
+    expect(TokenKind::Equal, "'='");
+    s.init_expr = parse_expr();
+  } else {
+    s.cond = parse_expr();
+  }
   while (true) {
     if (match(TokenKind::KwInvariant)) {
       s.invariants.push_back(parse_expr());

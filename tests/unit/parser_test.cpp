@@ -103,4 +103,51 @@ AWL_TEST(parser_recovers_after_malformed_declaration) {
   AWL_CHECK(found_good);
 }
 
+AWL_TEST(parser_classes_init_deinit_optional_bindings_and_inline_attr) {
+  SourceManager sm;
+  StringInterner interner;
+  DiagnosticEngine diags;
+
+  ModuleAst mod = parse_src(
+      "final class Node {\n"
+      "  var value: Int64\n"
+      "  var next: Node?\n"
+      "  init(value: Int64, next: Node?) {\n"
+      "    self.value = value\n"
+      "    self.next = next\n"
+      "  }\n"
+      "  deinit {\n"
+      "    printInt(self.value)\n"
+      "  }\n"
+      "  func read() -> Int64 { return self.value }\n"
+      "}\n"
+      "@inline(never)\n"
+      "func walk(head: Node?) -> Int64 {\n"
+      "  var cur: Node? = head\n"
+      "  var total: Int64 = 0\n"
+      "  while let n = cur {\n"
+      "    total += n.read()\n"
+      "    if let nxt = n.next {\n"
+      "      cur = nxt\n"
+      "    } else {\n"
+      "      cur = nil\n"
+      "    }\n"
+      "  }\n"
+      "  return total\n"
+      "}\n",
+      sm, interner, diags);
+
+  AWL_CHECK(!diags.has_errors());
+  AWL_CHECK_EQ(mod.top_level.size(), 2u);
+  const Decl &fn = mod.decls[mod.top_level[1]];
+  AWL_CHECK(has_flag(fn.flags, DeclFlags::NoInline));
+
+  std::ostringstream oss;
+  print_ast(mod, interner, oss);
+  std::string dumped = oss.str();
+  AWL_CHECK(dumped.find("Deinit") != std::string::npos);
+  AWL_CHECK(dumped.find("While let n = cur") != std::string::npos);
+  AWL_CHECK(dumped.find("If let nxt = n.next") != std::string::npos);
+}
+
 int main() { return awl::test::run_all_tests(); }

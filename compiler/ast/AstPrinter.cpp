@@ -199,7 +199,12 @@ void print_stmt(const ModuleAst &m, const StringInterner &in, StmtId id,
       break;
     case StmtKind::If:
       os << "If ";
-      print_expr(m, in, s.cond, os);
+      if (s.var_name != kInvalidSymbolId) {
+        os << (s.is_mutable ? "var " : "let ") << in.str(s.var_name) << " = ";
+        print_expr(m, in, s.init_expr, os);
+      } else {
+        print_expr(m, in, s.cond, os);
+      }
       os << "\n";
       print_stmt(m, in, s.then_body, depth + 1, os);
       if (s.else_body != kInvalidStmt) {
@@ -210,7 +215,12 @@ void print_stmt(const ModuleAst &m, const StringInterner &in, StmtId id,
       break;
     case StmtKind::While:
       os << "While ";
-      print_expr(m, in, s.cond, os);
+      if (s.var_name != kInvalidSymbolId) {
+        os << (s.is_mutable ? "var " : "let ") << in.str(s.var_name) << " = ";
+        print_expr(m, in, s.init_expr, os);
+      } else {
+        print_expr(m, in, s.cond, os);
+      }
       os << "\n";
       for (ExprId inv : s.invariants) {
         indent(os, depth + 1);
@@ -286,6 +296,11 @@ void print_decl(const ModuleAst &m, const StringInterner &in, DeclId id,
       if (has_flag(d.flags, DeclFlags::Verified)) os << "Verified ";
       if (has_flag(d.flags, DeclFlags::Extern)) os << "Extern ";
       if (has_flag(d.flags, DeclFlags::Async)) os << "Async ";
+      if (has_flag(d.flags, DeclFlags::Deinit)) {
+        os << "Deinit\n";
+        if (d.body != kInvalidStmt) print_stmt(m, in, d.body, depth + 1, os);
+        break;
+      }
       os << "Func " << in.str(d.name) << "(";
       for (size_t i = 0; i < d.params.size(); ++i) {
         if (i) os << ", ";

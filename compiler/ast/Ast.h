@@ -43,6 +43,9 @@ enum class DeclFlags : uint32_t {
   ObjC = 1u << 11,
   MainActor = 1u << 12,
   ExportC = 1u << 13,
+  Init = 1u << 14,
+  Deinit = 1u << 15,
+  NoInline = 1u << 16,
 };
 
 inline uint32_t operator|(DeclFlags a, DeclFlags b) {
