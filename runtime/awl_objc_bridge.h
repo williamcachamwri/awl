@@ -1,0 +1,46 @@
+#ifndef AWL_OBJC_BRIDGE_H
+#define AWL_OBJC_BRIDGE_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Public-ABI Objective-C runtime bridge (links dynamically to Apple's
+// /usr/lib/libobjc.A.dylib; never accesses private isa_t/SideTable/cache_t).
+
+void *awl_objc_get_class(const char *name);
+void *awl_objc_sel(const char *name);
+void *awl_objc_autorelease_push(void);
+void awl_objc_autorelease_pop(void *pool);
+void *awl_objc_retain(void *obj);
+void awl_objc_release(void *obj);
+
+void *awl_objc_msg0(void *obj, void *sel);
+void *awl_objc_msg1_ptr(void *obj, void *sel, void *arg0);
+void *awl_objc_msg1_i64(void *obj, void *sel, int64_t arg0);
+int64_t awl_objc_msg0_i64(void *obj, void *sel);
+int64_t awl_objc_msg1_i64_ret_i64(void *obj, void *sel, int64_t arg0);
+
+// Dynamic class registration using public objc_allocateClassPair /
+// class_addMethod / objc_registerClassPair (satisfies libobjc CFI).
+void *awl_objc_allocate_class_pair(const char *name, const char *super_name);
+int32_t awl_objc_add_method_i64_i64(void *cls, const char *sel_name,
+                                    int64_t (*imp)(void *, void *, int64_t));
+void awl_objc_register_class_pair(void *cls);
+
+// Foundation / AppKit convenience bridge helpers (implemented via public APIs)
+void *awl_objc_nsstring_utf8(const char *utf8);
+int64_t awl_objc_nsstring_length(void *nsstr);
+const char *awl_objc_nsstring_utf8_ptr(void *nsstr);
+
+// Native AppKit window verification helper (creates a real NSWindow using
+// AppKit public APIs and returns its backing frame width or negative on failure).
+double awl_appkit_probe_window(const char *title_utf8, double width, double height);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  // AWL_OBJC_BRIDGE_H

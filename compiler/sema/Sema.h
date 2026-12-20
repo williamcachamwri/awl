@@ -20,6 +20,7 @@ enum class CallTargetKind : uint8_t {
   BuiltinPrintInt,
   BuiltinPrintFloat,
   BuiltinPrintStr,
+  BuiltinCStr,
 };
 
 struct ResolvedCall {
@@ -107,6 +108,7 @@ class Sema {
   SymbolId sym_print_int_ = kInvalidSymbolId;
   SymbolId sym_print_float_ = kInvalidSymbolId;
   SymbolId sym_print_str_ = kInvalidSymbolId;
+  SymbolId sym_cstr_ = kInvalidSymbolId;
 };
 
 }  // namespace awl

@@ -70,6 +70,7 @@ enum class IrOp : uint8_t {
   PrintInt,
   PrintFloat,
   PrintStr,
+  StringPtr,
 
   ContractReq,
   ContractEns,

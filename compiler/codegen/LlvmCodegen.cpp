@@ -459,6 +459,9 @@ class LlvmEmitter {
             builder_.CreateCall(print_str_, {ptr, len});
             break;
           }
+          case IrOp::StringPtr:
+            res = builder_.CreateExtractValue(vals[inst.operands[0]], 0);
+            break;
           case IrOp::AssertCheck: {
             llvm::BasicBlock *trap_bb = llvm::BasicBlock::Create(ctx_, "assert.fail", lf);
             llvm::BasicBlock *ok_bb = llvm::BasicBlock::Create(ctx_, "assert.ok", lf);

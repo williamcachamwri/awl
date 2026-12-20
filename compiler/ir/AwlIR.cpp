@@ -57,6 +57,7 @@ const char *op_name(IrOp op) {
     case IrOp::PrintInt: return "print_int";
     case IrOp::PrintFloat: return "print_float";
     case IrOp::PrintStr: return "print_str";
+    case IrOp::StringPtr: return "string_ptr";
     case IrOp::ContractReq: return "contract_req";
     case IrOp::ContractEns: return "contract_ens";
     case IrOp::AssertCheck: return "assert_check";
@@ -716,6 +717,18 @@ class IrLowerer {
           ci.operands = {src};
           ci.span = e.span;
           emit(std::move(ci));
+          return r;
+        }
+        if (rc.kind == CallTargetKind::BuiltinCStr) {
+          ValueId v = lower_expr(rc.ordered_args[0]);
+          ValueId r = fn_->new_value(types_.raw_ptr_ty());
+          IrInst sp;
+          sp.op = IrOp::StringPtr;
+          sp.result = r;
+          sp.type = types_.raw_ptr_ty();
+          sp.operands = {v};
+          sp.span = e.span;
+          emit(std::move(sp));
           return r;
         }
         if (rc.kind == CallTargetKind::BuiltinPrintInt ||

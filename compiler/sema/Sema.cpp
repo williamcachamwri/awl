@@ -22,6 +22,7 @@ Sema::Sema(const ModuleAst &mod, StringInterner &interner, TypeRegistry &types,
   sym_print_int_ = interner_.intern("printInt");
   sym_print_float_ = interner_.intern("printFloat");
   sym_print_str_ = interner_.intern("printStr");
+  sym_cstr_ = interner_.intern("cstr");
 }
 
 SemaResult Sema::analyze() {
@@ -631,6 +632,22 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
     return types_.error_ty();
   }
   SymbolId name = callee.ident;
+
+  if (name == sym_cstr_) {
+    if (!in_unsafe_block_) {
+      diags_.error("S0023", e.span, "obtaining raw C string pointer via 'cstr' requires 'unsafe'");
+    }
+    if (e.call_args.size() != 1) {
+      diags_.error("S0019", e.span, "'cstr' expects exactly 1 String argument");
+      return types_.error_ty();
+    }
+    check_expr(e.call_args[0].value, types_.string_ty());
+    ResolvedCall rc;
+    rc.kind = CallTargetKind::BuiltinCStr;
+    rc.ordered_args.push_back(e.call_args[0].value);
+    res_.calls[eid] = std::move(rc);
+    return types_.raw_ptr_ty();
+  }
 
   // Builtin print helpers for early executable verification
   if (name == sym_print_int_ || name == sym_print_float_ || name == sym_print_str_) {

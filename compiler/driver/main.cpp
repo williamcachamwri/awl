@@ -45,6 +45,7 @@ struct CliOptions {
   std::vector<std::string> frameworks;
   std::vector<std::string> extra_objects;
   int opt_level = 0;
+  bool link_objc = false;
   OutputMode mode = OutputMode::Executable;
   bool show_version = false;
   bool show_help = false;
@@ -66,6 +67,7 @@ void print_usage(std::ostream &os) {
      << "  --target <triple>    LLVM target triple (default: arm64-apple-macosx15.0.0)\n"
      << "  --sdk <path>         Apple SDK sysroot path\n"
      << "  --runtime-lib <path> Path to libawl_runtime.a\n"
+     << "  --objc               Link Awl Objective-C runtime bridge and Foundation\n"
      << "  -framework <Name>    Link Apple framework\n"
      << "  -h, --help           Show this help\n";
 }
@@ -107,8 +109,11 @@ bool parse_args(int argc, char **argv, CliOptions &opts) {
       opts.target_triple = argv[++i];
     } else if (a == "--runtime-lib" && i + 1 < argc) {
       opts.runtime_lib = argv[++i];
+    } else if (a == "--objc") {
+      opts.link_objc = true;
     } else if (a == "-framework" && i + 1 < argc) {
       opts.frameworks.push_back(argv[++i]);
+      opts.link_objc = true;
     } else if (a.size() > 2 && a.substr(a.size() - 2) == ".o") {
       opts.extra_objects.push_back(a);
     } else if (!a.empty() && a[0] == '-') {
@@ -331,6 +336,19 @@ int main(int argc, char **argv) {
   link_cmd.push_back(tmp_obj);
   for (const auto &xo : opts.extra_objects) link_cmd.push_back(xo);
   if (!rt.empty()) link_cmd.push_back(rt);
+  if (opts.link_objc) {
+#ifdef AWL_DEFAULT_OBJC_RUNTIME_LIB
+    std::error_code ec_o;
+    if (std::filesystem::exists(AWL_DEFAULT_OBJC_RUNTIME_LIB, ec_o)) {
+      link_cmd.push_back(AWL_DEFAULT_OBJC_RUNTIME_LIB);
+    }
+#endif
+    link_cmd.push_back("-lobjc");
+    link_cmd.push_back("-framework");
+    link_cmd.push_back("Foundation");
+    link_cmd.push_back("-framework");
+    link_cmd.push_back("AppKit");
+  }
   for (const auto &fw : opts.frameworks) {
     link_cmd.push_back("-framework");
     link_cmd.push_back(fw);
