@@ -18,6 +18,6 @@ add_test(NAME awl_parser_test COMMAND awl_parser_test)
 
 add_executable(awl_sema_test sema_test.cpp)
 target_link_libraries(awl_sema_test
-  PRIVATE awl_sema awl_compiler_flags
+  PRIVATE awl_sema awl_parser awl_compiler_flags
 )
 add_test(NAME awl_sema_test COMMAND awl_sema_test)
