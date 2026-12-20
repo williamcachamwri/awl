@@ -1,0 +1,40 @@
+# Build outputs
+build/
+build-*/
+out/
+cmake-build-*/
+compile_commands.json
+
+# Compiled binaries and objects
+*.o
+*.obj
+*.a
+*.dylib
+*.so
+*.bc
+*.s
+*.dSYM/
+*.profraw
+*.profdata
+
+# IDE and OS files
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Temporary benchmark and fuzz outputs
+benchmarks/results/tmp/
+tests/fuzz/artifacts/
+crash-*
+leak-*
+timeout-*
+oom-*
+
+# Local caches
+.cache/
+.ccache/
+*.pyc
+__pycache__/
