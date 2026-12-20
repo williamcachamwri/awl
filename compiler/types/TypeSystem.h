@@ -43,6 +43,7 @@ struct FieldLayout {
   uint32_t offset = 0;
   bool is_mutable = false;
   bool is_weak = false;
+  ExprId default_init = kInvalidExpr;
 };
 
 struct EnumVariantInfo {

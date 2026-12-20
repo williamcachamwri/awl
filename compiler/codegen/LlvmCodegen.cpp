@@ -202,7 +202,7 @@ class LlvmEmitter {
           {name_gv, llvm::ConstantInt::get(i32_ty, inst_size),
            llvm::ConstantInt::get(i32_ty, inst_align), deinit_ptr});
       auto *desc_gv = new llvm::GlobalVariable(
-          mod_, type_desc_ty_, true, llvm::GlobalValue::InternalLinkage,
+          mod_, type_desc_ty_, true, llvm::GlobalValue::LinkOnceODRLinkage,
           init, "awl.desc." + cname);
       class_descs_[tid] = desc_gv;
     }

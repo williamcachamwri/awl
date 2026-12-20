@@ -1,0 +1,14 @@
+struct Vec2 {
+  var x: Int64
+  var y: Int64
+}
+
+final class Counter {
+  var n: Int64 = 0
+  init() {}
+  func bump() { self.n += 1 }
+}
+
+func dot(a: Vec2, b: Vec2) -> Int64 {
+  return a.x * b.x + a.y * b.y
+}

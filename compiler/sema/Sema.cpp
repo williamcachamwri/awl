@@ -152,7 +152,11 @@ bool Sema::compute_struct_layout(TypeId tid, std::vector<uint8_t> &visit_state,
     const TypeInfo &fti = types_.info(ft);
     uint32_t fa = std::max<uint32_t>(1, fti.align);
     offset = align_up(offset, fa);
-    fields.push_back(FieldLayout{mem.name, ft, offset, mem.is_mutable, mem.is_weak});
+    if (mem.field_init != kInvalidExpr) {
+      check_expr(mem.field_init, ft);
+    }
+    fields.push_back(FieldLayout{mem.name, ft, offset, mem.is_mutable,
+                                 mem.is_weak, mem.field_init});
     offset += fti.size;
     max_align = std::max(max_align, fa);
     if (fti.is_noncopyable) any_noncopyable = true;
@@ -415,7 +419,11 @@ TypeId Sema::instantiate_generic_struct(DeclId decl_id,
     const TypeInfo &fti = types_.info(ft);
     uint32_t fa = std::max<uint32_t>(1, fti.align);
     offset = align_up(offset, fa);
-    fields.push_back(FieldLayout{mem.name, ft, offset, mem.is_mutable, mem.is_weak});
+    if (mem.field_init != kInvalidExpr) {
+      check_expr(mem.field_init, ft);
+    }
+    fields.push_back(FieldLayout{mem.name, ft, offset, mem.is_mutable,
+                                 mem.is_weak, mem.field_init});
     offset += fti.size;
     max_align = std::max(max_align, fa);
     if (fti.is_noncopyable) any_noncopyable = true;
@@ -1515,10 +1523,10 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
         res_.calls[eid] = std::move(rc);
         return tid;
       }
-      if (e.call_args.size() != ti.fields.size()) {
+      if (e.call_args.size() > ti.fields.size()) {
         diags_.error("S0019", e.span,
                      "constructor for '" + types_.format_type(tid) +
-                         "' expects " + std::to_string(ti.fields.size()) +
+                         "' expects at most " + std::to_string(ti.fields.size()) +
                          " argument(s), found " + std::to_string(e.call_args.size()));
         return types_.error_ty();
       }
@@ -1527,16 +1535,26 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
                                               : CallTargetKind::ClassCtor;
       rc.target_type = tid;
       for (size_t i = 0; i < ti.fields.size(); ++i) {
-        if (e.call_args[i].label != kInvalidSymbolId &&
-            e.call_args[i].label != ti.fields[i].name) {
-          diags_.error("S0019", e.call_args[i].span,
-                       "argument label '" +
-                           std::string(interner_.str(e.call_args[i].label)) +
-                           "' does not match field '" +
-                           std::string(interner_.str(ti.fields[i].name)) + "'");
+        if (i < e.call_args.size()) {
+          if (e.call_args[i].label != kInvalidSymbolId &&
+              e.call_args[i].label != ti.fields[i].name) {
+            diags_.error("S0019", e.call_args[i].span,
+                         "argument label '" +
+                             std::string(interner_.str(e.call_args[i].label)) +
+                             "' does not match field '" +
+                             std::string(interner_.str(ti.fields[i].name)) + "'");
+          }
+          check_expr(e.call_args[i].value, ti.fields[i].type);
+          rc.ordered_args.push_back(e.call_args[i].value);
+        } else if (ti.fields[i].default_init != kInvalidExpr) {
+          rc.ordered_args.push_back(ti.fields[i].default_init);
+        } else {
+          diags_.error("S0019", e.span,
+                       "missing argument for field '" +
+                           std::string(interner_.str(ti.fields[i].name)) +
+                           "' in constructor for '" + types_.format_type(tid) + "'");
+          return types_.error_ty();
         }
-        check_expr(e.call_args[i].value, ti.fields[i].type);
-        rc.ordered_args.push_back(e.call_args[i].value);
       }
       res_.calls[eid] = std::move(rc);
       return tid;

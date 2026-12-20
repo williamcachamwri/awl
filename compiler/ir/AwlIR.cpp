@@ -120,7 +120,18 @@ class IrLowerer {
                                                  sema_.func_sigs.at(mem_id)));
             }
           }
-          out.functions.push_back(synthesize_class_deinit(ctid, d.span));
+          if (has_flag(d.flags, DeclFlags::ImportedDecl)) {
+            IrFunction decl_deinit;
+            std::string cname = types_.format_type(ctid);
+            decl_deinit.name = "deinit_" + cname;
+            decl_deinit.link_name = "awl_deinit_" + cname;
+            decl_deinit.is_extern = true;
+            decl_deinit.return_type = types_.void_ty();
+            decl_deinit.params.push_back(IrParam{"self", ctid, OwnershipMod::Borrow});
+            out.functions.push_back(std::move(decl_deinit));
+          } else {
+            out.functions.push_back(synthesize_class_deinit(ctid, d.span));
+          }
         }
       } else if (d.kind == DeclKind::Enum) {
         auto it = sema_.named_types.find(d.name);
@@ -382,7 +393,9 @@ class IrLowerer {
     fn.name = std::string(interner_.str(d.name));
     fn.link_name = sig.link_name;
     fn.flags = d.flags;
-    fn.is_extern = has_flag(d.flags, DeclFlags::Extern) || d.body == kInvalidStmt;
+    fn.is_extern = has_flag(d.flags, DeclFlags::Extern) ||
+                   has_flag(d.flags, DeclFlags::ImportedDecl) ||
+                   d.body == kInvalidStmt;
     fn.is_verified = has_flag(d.flags, DeclFlags::Verified);
     fn.can_throw = sig.can_throw;
     fn.error_type = sig.error_type;

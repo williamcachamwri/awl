@@ -68,3 +68,21 @@ echo "PASS native typed throws(E) and do-catch tests (-O0 and -O2)"
 "$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/generics_e2e.awl" -o "$TMP/generics_O2"
 "$TMP/generics_O2"
 echo "PASS native generic struct and function monomorphization tests (-O0 and -O2)"
+
+# 9. Multi-file build with interface-hash incremental cache
+CACHE="$TMP/cache"
+MF="$REPO_ROOT/tests/multifile"
+cnt() { ls "$CACHE" | wc -l | tr -d ' '; }
+"$AWLC" -j 2 --runtime-lib "$RT" --incremental-cache "$CACHE" "$MF/shapes.awl" "$MF/main.awl" -o "$TMP/mf1"
+"$TMP/mf1"
+[ "$(cnt)" = "2" ]
+# Unchanged rebuild: no new objects
+"$AWLC" --runtime-lib "$RT" --incremental-cache "$CACHE" "$MF/shapes.awl" "$MF/main.awl" -o "$TMP/mf2"
+[ "$(cnt)" = "2" ]
+# Body-only edit: only the edited file is recompiled
+cp "$MF/shapes.awl" "$TMP/shapes_body.awl"
+sed -i '' 's/a.x \* b.x + a.y \* b.y/b.x * a.x + b.y * a.y/' "$TMP/shapes_body.awl"
+"$AWLC" --runtime-lib "$RT" --incremental-cache "$CACHE" "$TMP/shapes_body.awl" "$MF/main.awl" -o "$TMP/mf3"
+"$TMP/mf3"
+[ "$(cnt)" = "3" ]
+echo "PASS multi-file build and interface-hash incremental cache tests"

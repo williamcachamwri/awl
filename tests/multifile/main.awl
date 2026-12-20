@@ -1,0 +1,9 @@
+func main() -> Int32 {
+  let v = Vec2(x: 3, y: 4)
+  assert dot(a: v, b: v) == 25
+  let c = Counter()
+  c.bump()
+  c.bump()
+  assert c.n == 2
+  return 0
+}

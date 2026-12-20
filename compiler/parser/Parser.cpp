@@ -159,6 +159,7 @@ DeclId Parser::parse_top_level_decl() {
     if (sv == "objc") flags |= static_cast<uint32_t>(DeclFlags::ObjC);
     if (sv == "MainActor") flags |= static_cast<uint32_t>(DeclFlags::MainActor);
     if (sv == "export") flags |= static_cast<uint32_t>(DeclFlags::ExportC);
+    if (sv == "imported") flags |= static_cast<uint32_t>(DeclFlags::ImportedDecl);
     if (match(TokenKind::LParen)) {
       if (check(TokenKind::StringLiteral)) {
         Token s = advance();

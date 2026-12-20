@@ -2,10 +2,16 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
+#include <mutex>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "Ast.h"
@@ -37,14 +43,16 @@ enum class OutputMode {
 };
 
 struct CliOptions {
-  std::string input_path;
+  std::vector<std::string> input_paths;
   std::string output_path;
   std::string sdk_path;
   std::string runtime_lib;
+  std::string incremental_cache_dir;
   std::string target_triple = "arm64-apple-macosx15.0.0";
   std::vector<std::string> frameworks;
   std::vector<std::string> extra_objects;
   int opt_level = 0;
+  unsigned jobs = 0;  // 0 = auto
   bool link_objc = false;
   OutputMode mode = OutputMode::Executable;
   bool show_version = false;
@@ -52,24 +60,26 @@ struct CliOptions {
 };
 
 void print_usage(std::ostream &os) {
-  os << "Usage: awlc [options] <source.awl>\n"
+  os << "Usage: awlc [options] <source.awl> [more.awl ...]\n"
      << "Options:\n"
-     << "  --version            Print compiler version\n"
-     << "  -o <path>            Output file path\n"
-     << "  -O0|-O1|-O2|-O3      Optimization level (default: -O0)\n"
-     << "  --emit-ast           Print parsed AST and exit\n"
-     << "  --emit-ir            Print verified Awl IR and exit\n"
-     << "  --emit-llvm          Emit LLVM IR (.ll)\n"
-     << "  --emit-assembly      Emit native assembly (.s)\n"
-     << "  --emit-object        Emit native Mach-O object (.o)\n"
-     << "  --typecheck          Run frontend and semantic checks only\n"
-     << "  --verify-only        Run formal verification checks and report obligations\n"
-     << "  --target <triple>    LLVM target triple (default: arm64-apple-macosx15.0.0)\n"
-     << "  --sdk <path>         Apple SDK sysroot path\n"
-     << "  --runtime-lib <path> Path to libawl_runtime.a\n"
-     << "  --objc               Link Awl Objective-C runtime bridge and Foundation\n"
-     << "  -framework <Name>    Link Apple framework\n"
-     << "  -h, --help           Show this help\n";
+     << "  --version                  Print compiler version\n"
+     << "  -o <path>                  Output file path\n"
+     << "  -O0|-O1|-O2|-O3            Optimization level (default: -O0)\n"
+     << "  -j <N>                     Parallel worker threads for multi-file builds\n"
+     << "  --incremental-cache <dir>  Interface-hash incremental object cache directory\n"
+     << "  --emit-ast                 Print parsed AST and exit\n"
+     << "  --emit-ir                  Print verified Awl IR and exit\n"
+     << "  --emit-llvm                Emit LLVM IR (.ll)\n"
+     << "  --emit-assembly            Emit native assembly (.s)\n"
+     << "  --emit-object              Emit native Mach-O object (.o)\n"
+     << "  --typecheck                Run frontend and semantic checks only\n"
+     << "  --verify-only              Run formal verification checks and report obligations\n"
+     << "  --target <triple>          LLVM target triple (default: arm64-apple-macosx15.0.0)\n"
+     << "  --sdk <path>               Apple SDK sysroot path\n"
+     << "  --runtime-lib <path>       Path to libawl_runtime.a\n"
+     << "  --objc                     Link Awl Objective-C runtime bridge and Foundation\n"
+     << "  -framework <Name>          Link Apple framework\n"
+     << "  -h, --help                 Show this help\n";
 }
 
 bool parse_args(int argc, char **argv, CliOptions &opts) {
@@ -103,6 +113,11 @@ bool parse_args(int argc, char **argv, CliOptions &opts) {
       opts.opt_level = 3;
     } else if (a == "-o" && i + 1 < argc) {
       opts.output_path = argv[++i];
+    } else if (a == "-j" && i + 1 < argc) {
+      int j = std::atoi(argv[++i]);
+      opts.jobs = (j > 0) ? static_cast<unsigned>(j) : 1u;
+    } else if (a == "--incremental-cache" && i + 1 < argc) {
+      opts.incremental_cache_dir = argv[++i];
     } else if (a == "--sdk" && i + 1 < argc) {
       opts.sdk_path = argv[++i];
     } else if (a == "--target" && i + 1 < argc) {
@@ -119,14 +134,199 @@ bool parse_args(int argc, char **argv, CliOptions &opts) {
     } else if (!a.empty() && a[0] == '-') {
       std::cerr << "awlc: unknown option '" << a << "'\n";
       return false;
-    } else if (opts.input_path.empty()) {
-      opts.input_path = a;
     } else {
-      std::cerr << "awlc: multiple input files not yet supported: '" << a << "'\n";
-      return false;
+      opts.input_paths.push_back(a);
     }
   }
   return true;
+}
+
+// 128-bit dual-lane deterministic hash (FNV-1a + DJB2/SplitMix) for cache keys.
+struct Hash128 {
+  uint64_t h1 = 0xcbf29ce484222325ull;
+  uint64_t h2 = 0x9e3779b97f4a7c15ull;
+
+  void update(std::string_view s) {
+    for (unsigned char c : s) {
+      h1 ^= c;
+      h1 *= 0x100000001b3ull;
+      h2 = (h2 ^ (static_cast<uint64_t>(c) + 0x9e3779b97f4a7c15ull + (h2 << 6) + (h2 >> 2)));
+    }
+    h1 ^= 0xffull;
+    h1 *= 0x100000001b3ull;
+  }
+
+  std::string hex() const {
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0') << std::setw(16) << h1
+        << std::setw(16) << h2;
+    return oss.str();
+  }
+};
+
+void emit_type_ref_src(const awl::ModuleAst &m, const awl::StringInterner &in,
+                       awl::TypeRefId id, std::ostream &os) {
+  if (id == awl::kInvalidTypeRef || id >= m.types.size()) return;
+  const awl::TypeRef &t = m.types[id];
+  switch (t.kind) {
+    case awl::TypeRefKind::Named:
+      os << in.str(t.name);
+      if (!t.args.empty()) {
+        os << "<";
+        for (size_t i = 0; i < t.args.size(); ++i) {
+          if (i) os << ", ";
+          emit_type_ref_src(m, in, t.args[i], os);
+        }
+        os << ">";
+      }
+      break;
+    case awl::TypeRefKind::Optional:
+      emit_type_ref_src(m, in, t.inner, os);
+      os << "?";
+      break;
+    case awl::TypeRefKind::Array:
+      os << "[";
+      emit_type_ref_src(m, in, t.inner, os);
+      os << "]";
+      break;
+    case awl::TypeRefKind::Function:
+      os << "(";
+      for (size_t i = 0; i < t.args.size(); ++i) {
+        if (i) os << ", ";
+        emit_type_ref_src(m, in, t.args[i], os);
+      }
+      os << ") -> ";
+      emit_type_ref_src(m, in, t.ret, os);
+      break;
+  }
+}
+
+void emit_func_header_stub(const awl::ModuleAst &m, const awl::SourceManager &sm,
+                           const awl::StringInterner &in, const awl::Decl &d,
+                           std::ostream &os) {
+  // Never export `main` across translation units.
+  if (in.str(d.name) == "main" && !awl::has_flag(d.flags, awl::DeclFlags::Init) &&
+      !awl::has_flag(d.flags, awl::DeclFlags::Deinit)) {
+    return;
+  }
+  // Generic templates need their full body available for cross-file monomorphization.
+  if (!d.generic_params.empty()) {
+    os << sm.slice(d.span) << "\n";
+    return;
+  }
+  if (awl::has_flag(d.flags, awl::DeclFlags::Deinit)) {
+    return;  // Deinit is invoked solely via runtime descriptor in the defining TU.
+  }
+  if (!d.export_name.empty()) {
+    os << "@export(\"" << d.export_name << "\") ";
+  } else if (awl::has_flag(d.flags, awl::DeclFlags::ExportC)) {
+    os << "@export ";
+  }
+  if (awl::has_flag(d.flags, awl::DeclFlags::Extern)) {
+    os << "extern ";
+  } else {
+    os << "@imported ";
+  }
+  if (awl::has_flag(d.flags, awl::DeclFlags::Verified)) os << "verified ";
+  if (awl::has_flag(d.flags, awl::DeclFlags::NoInline)) os << "@inline(never) ";
+  if (awl::has_flag(d.flags, awl::DeclFlags::Init)) {
+    os << "init(";
+  } else {
+    os << "func " << in.str(d.name) << "(";
+  }
+  for (size_t i = 0; i < d.params.size(); ++i) {
+    if (i) os << ", ";
+    const auto &p = d.params[i];
+    if (p.external_label != p.name) {
+      os << in.str(p.external_label) << " ";
+    }
+    os << in.str(p.name) << ": ";
+    if (p.ownership == awl::OwnershipMod::Borrow) os << "borrow ";
+    else if (p.ownership == awl::OwnershipMod::Inout) os << "inout ";
+    else if (p.ownership == awl::OwnershipMod::Move) os << "move ";
+    emit_type_ref_src(m, in, p.type, os);
+  }
+  os << ")";
+  if (d.can_throw) {
+    os << " throws";
+    if (d.error_type != awl::kInvalidTypeRef) {
+      os << "(";
+      emit_type_ref_src(m, in, d.error_type, os);
+      os << ")";
+    }
+  }
+  if (d.return_type != awl::kInvalidTypeRef) {
+    os << " -> ";
+    emit_type_ref_src(m, in, d.return_type, os);
+  }
+  os << ";\n";
+}
+
+// Emits canonical body-free Awl interface source for a parsed file.
+// Function body edits produce the exact same interface string and hash.
+std::string emit_interface_source(const awl::ModuleAst &m,
+                                  const awl::SourceManager &sm,
+                                  const awl::StringInterner &in) {
+  std::ostringstream os;
+  for (awl::DeclId did : m.top_level) {
+    const awl::Decl &d = m.decls[did];
+    if (d.kind == awl::DeclKind::Func) {
+      emit_func_header_stub(m, sm, in, d, os);
+    } else if (d.kind == awl::DeclKind::Struct || d.kind == awl::DeclKind::Class) {
+      if (!d.generic_params.empty()) {
+        os << sm.slice(d.span) << "\n";
+        continue;
+      }
+      if (d.kind == awl::DeclKind::Class) os << "@imported ";
+      if (awl::has_flag(d.flags, awl::DeclFlags::ObjC)) os << "@objc ";
+      if (awl::has_flag(d.flags, awl::DeclFlags::Noncopyable)) os << "noncopyable ";
+      if (awl::has_flag(d.flags, awl::DeclFlags::Final)) os << "final ";
+      os << (d.kind == awl::DeclKind::Struct ? "struct " : "class ")
+         << in.str(d.name) << " {\n";
+      for (awl::DeclId mid : d.members) {
+        const awl::Decl &mem = m.decls[mid];
+        if (mem.kind == awl::DeclKind::Field) {
+          os << "  " << (mem.is_weak ? "weak " : "")
+             << (mem.is_mutable ? "var " : "let ") << in.str(mem.name) << ": ";
+          emit_type_ref_src(m, in, mem.field_type, os);
+          if (mem.field_init != awl::kInvalidExpr) {
+            os << " = " << sm.slice(m.exprs[mem.field_init].span);
+          }
+          os << "\n";
+        } else if (mem.kind == awl::DeclKind::Func) {
+          os << "  ";
+          emit_func_header_stub(m, sm, in, mem, os);
+        }
+      }
+      os << "}\n";
+    } else if (d.kind == awl::DeclKind::Enum) {
+      os << "enum " << in.str(d.name) << " {\n";
+      for (const auto &ec : d.enum_cases) {
+        os << "  case " << in.str(ec.name);
+        if (!ec.payload_types.empty()) {
+          os << "(";
+          for (size_t i = 0; i < ec.payload_types.size(); ++i) {
+            if (i) os << ", ";
+            emit_type_ref_src(m, in, ec.payload_types[i], os);
+          }
+          os << ")";
+        }
+        os << "\n";
+      }
+      for (awl::DeclId mid : d.members) {
+        if (m.decls[mid].kind == awl::DeclKind::Func) {
+          os << "  ";
+          emit_func_header_stub(m, sm, in, m.decls[mid], os);
+        }
+      }
+      os << "}\n";
+    } else if (d.kind == awl::DeclKind::TypeAlias) {
+      os << "typealias " << in.str(d.name) << " = ";
+      emit_type_ref_src(m, in, d.field_type, os);
+      os << "\n";
+    }
+  }
+  return os.str();
 }
 
 std::string discover_macos_sdk() {
@@ -145,7 +345,6 @@ std::string discover_runtime_lib(const char *argv0) {
   std::error_code ec;
   fs::path exe = fs::weakly_canonical(fs::path(argv0), ec);
   if (!ec) {
-    // Check build/<preset>/runtime/libawl_runtime.a relative to compiler/driver/awlc
     fs::path candidate = exe.parent_path().parent_path().parent_path() / "runtime" / "libawl_runtime.a";
     if (fs::exists(candidate, ec)) return candidate.string();
     fs::path sibling = exe.parent_path() / "libawl_runtime.a";
@@ -172,6 +371,311 @@ int run_subprocess(const std::vector<std::string> &args) {
   return -1;
 }
 
+bool compile_buffer_to_object(const std::string &display_name,
+                              const std::string &combined_source,
+                              const CliOptions &opts,
+                              const std::string &obj_path,
+                              std::string &err_out) {
+  awl::SourceManager sm;
+  awl::LoadError lerr;
+  auto fid = sm.add_buffer(display_name, combined_source, &lerr);
+  if (!fid.has_value()) {
+    err_out = "awlc: error: " + lerr.message + "\n";
+    return false;
+  }
+  awl::StringInterner interner;
+  awl::DiagnosticEngine diags;
+
+  awl::Lexer lexer(sm, *fid, interner, diags);
+  awl::LexResult lex = lexer.lex_all();
+  if (diags.has_errors()) {
+    err_out = diags.format_all(sm);
+    return false;
+  }
+  awl::Parser parser(sm, *fid, std::move(lex), interner, diags);
+  awl::ModuleAst ast = parser.parse_module();
+  if (diags.has_errors()) {
+    err_out = diags.format_all(sm);
+    return false;
+  }
+  awl::TypeRegistry types(interner);
+  awl::Sema sema(ast, interner, types, diags);
+  awl::SemaResult sres = sema.analyze();
+  if (diags.has_errors()) {
+    err_out = diags.format_all(sm);
+    return false;
+  }
+  if (!awl::check_ownership(ast, sres, interner, types, diags) || diags.has_errors()) {
+    err_out = diags.format_all(sm);
+    return false;
+  }
+  awl::VerificationReport vrep =
+      awl::verify_module_contracts(ast, sres, interner, types, diags);
+  if (!vrep.all_proved() || diags.has_errors()) {
+    err_out = diags.format_all(sm);
+    return false;
+  }
+  if (opts.mode == OutputMode::TypecheckOnly) return true;
+
+  awl::IrModule ir = awl::lower_to_ir(ast, sres, interner, types, diags);
+  if (!awl::verify_ir(ir, types, diags) || diags.has_errors()) {
+    err_out = diags.format_all(sm);
+    return false;
+  }
+  if (opts.opt_level > 0) {
+    awl::optimize_ir(ir, types, diags);
+    if (diags.has_errors()) {
+      err_out = diags.format_all(sm);
+      return false;
+    }
+  }
+  awl::CodegenOptions cg_opts;
+  cg_opts.target_triple = opts.target_triple;
+  cg_opts.opt_level = opts.opt_level;
+  cg_opts.emit = awl::EmitKind::Object;
+  cg_opts.output_path = obj_path;
+  if (!awl::generate_code(ir, types, cg_opts, diags)) {
+    err_out = diags.format_all(sm);
+    return false;
+  }
+  return true;
+}
+
+int link_objects(const CliOptions &opts, const char *argv0,
+                 const std::vector<std::string> &objects,
+                 const std::string &out_exe) {
+  std::string sdk = opts.sdk_path.empty() ? discover_macos_sdk() : opts.sdk_path;
+  std::string rt = opts.runtime_lib.empty() ? discover_runtime_lib(argv0) : opts.runtime_lib;
+
+  std::vector<std::string> link_cmd = {
+      "/usr/bin/clang", "-arch", "arm64", "-Wl,-dead_strip",
+  };
+  if (!sdk.empty()) {
+    link_cmd.push_back("-isysroot");
+    link_cmd.push_back(sdk);
+  }
+  for (const auto &obj : objects) link_cmd.push_back(obj);
+  for (const auto &xo : opts.extra_objects) link_cmd.push_back(xo);
+  if (!rt.empty()) link_cmd.push_back(rt);
+  if (opts.link_objc) {
+#ifdef AWL_DEFAULT_OBJC_RUNTIME_LIB
+    std::error_code ec_o;
+    if (std::filesystem::exists(AWL_DEFAULT_OBJC_RUNTIME_LIB, ec_o)) {
+      link_cmd.push_back(AWL_DEFAULT_OBJC_RUNTIME_LIB);
+    }
+#endif
+    link_cmd.push_back("-lobjc");
+    link_cmd.push_back("-framework");
+    link_cmd.push_back("Foundation");
+    link_cmd.push_back("-framework");
+    link_cmd.push_back("AppKit");
+  }
+  for (const auto &fw : opts.frameworks) {
+    link_cmd.push_back("-framework");
+    link_cmd.push_back(fw);
+  }
+  link_cmd.push_back("-o");
+  link_cmd.push_back(out_exe);
+  return run_subprocess(link_cmd);
+}
+
+int run_multifile_build(const CliOptions &opts, const char *argv0) {
+  namespace fs = std::filesystem;
+  const size_t n = opts.input_paths.size();
+
+  struct FileUnit {
+    std::string path;
+    std::string content;
+    std::string iface_src;
+    std::string content_hash;
+    std::string iface_hash;
+    std::string obj_path;
+    bool cache_hit = false;
+  };
+  std::vector<FileUnit> units(n);
+
+  // Stage 1: Load, parse, and extract body-insensitive canonical interfaces.
+  for (size_t i = 0; i < n; ++i) {
+    units[i].path = opts.input_paths[i];
+    awl::SourceManager sm;
+    awl::LoadError lerr;
+    auto fid = sm.load_file(units[i].path, &lerr);
+    if (!fid.has_value()) {
+      std::cerr << "awlc: error: " << lerr.message << "\n";
+      return 1;
+    }
+    units[i].content = sm.get_file(*fid)->content;
+    awl::StringInterner interner;
+    awl::DiagnosticEngine diags;
+    awl::Lexer lex(sm, *fid, interner, diags);
+    awl::LexResult lr = lex.lex_all();
+    if (diags.has_errors()) {
+      diags.print_all(sm, std::cerr);
+      return 1;
+    }
+    awl::Parser parser(sm, *fid, std::move(lr), interner, diags);
+    awl::ModuleAst ast = parser.parse_module();
+    if (diags.has_errors()) {
+      diags.print_all(sm, std::cerr);
+      return 1;
+    }
+    units[i].iface_src = emit_interface_source(ast, sm, interner);
+
+    Hash128 ch;
+    ch.update(units[i].content);
+    units[i].content_hash = ch.hex();
+
+    Hash128 ih;
+    ih.update(units[i].iface_src);
+    units[i].iface_hash = ih.hex();
+  }
+
+  // Compute combined module interface fingerprint (insensitive to function bodies).
+  Hash128 mod_ih;
+  mod_ih.update("awlc-0.1.0");
+  mod_ih.update(opts.target_triple);
+  mod_ih.update(std::to_string(opts.opt_level));
+  for (const auto &u : units) {
+    mod_ih.update(u.iface_hash);
+  }
+  std::string mod_iface_hex = mod_ih.hex();
+
+  bool use_cache = !opts.incremental_cache_dir.empty() &&
+                   opts.mode != OutputMode::TypecheckOnly;
+  std::vector<std::string> temp_objects_to_remove;
+  if (use_cache) {
+    std::error_code ec;
+    fs::create_directories(opts.incremental_cache_dir, ec);
+    if (ec) {
+      std::cerr << "awlc: cannot create cache dir: " << ec.message() << "\n";
+      return 1;
+    }
+  }
+
+  std::vector<size_t> misses;
+  for (size_t i = 0; i < n; ++i) {
+    if (use_cache) {
+      Hash128 fk;
+      fk.update(units[i].content_hash);
+      fk.update(mod_iface_hex);
+      std::string stem = fs::path(units[i].path).stem().string();
+      fs::path cached = fs::path(opts.incremental_cache_dir) /
+                        (stem + "_" + fk.hex() + ".o");
+      units[i].obj_path = cached.string();
+      std::error_code ec;
+      if (fs::exists(cached, ec) && fs::file_size(cached, ec) > 0) {
+        units[i].cache_hit = true;
+      } else {
+        misses.push_back(i);
+      }
+    } else {
+      std::string tmp_obj =
+          (opts.output_path.empty() ? "a.out" : opts.output_path) +
+          ".awl_tu" + std::to_string(i) + "_" + std::to_string(getpid()) + ".o";
+      units[i].obj_path = tmp_obj;
+      if (opts.mode != OutputMode::TypecheckOnly) {
+        temp_objects_to_remove.push_back(tmp_obj);
+      }
+      misses.push_back(i);
+    }
+  }
+
+  // Stage 2: Compile only cache-miss TUs in parallel across worker threads.
+  std::atomic<bool> failed{false};
+  std::atomic<size_t> next_miss{0};
+  std::mutex err_mu;
+  std::string first_err;
+
+  auto compile_one = [&](size_t idx) {
+    std::string combined;
+    combined.reserve(units[idx].content.size() + 4096);
+    for (size_t j = 0; j < n; ++j) {
+      if (j != idx && !units[j].iface_src.empty()) {
+        combined += units[j].iface_src;
+        combined.push_back('\n');
+      }
+    }
+    combined += units[idx].content;
+
+    std::string target_obj = units[idx].obj_path;
+    std::string tmp_write =
+        use_cache ? (target_obj + ".tmp." + std::to_string(getpid())) : target_obj;
+    std::string err;
+    if (!compile_buffer_to_object(units[idx].path, combined, opts, tmp_write, err)) {
+      std::lock_guard<std::mutex> lk(err_mu);
+      if (first_err.empty()) first_err = std::move(err);
+      failed.store(true);
+      std::error_code ec;
+      if (use_cache) fs::remove(tmp_write, ec);
+      return;
+    }
+    if (use_cache) {
+      std::error_code ec;
+      fs::rename(tmp_write, target_obj, ec);
+      if (ec) {
+        std::lock_guard<std::mutex> lk(err_mu);
+        if (first_err.empty()) {
+          first_err = "awlc: failed to commit cache object: " + ec.message() + "\n";
+        }
+        failed.store(true);
+      }
+    }
+  };
+
+  if (!misses.empty()) {
+    unsigned hw = std::thread::hardware_concurrency();
+    unsigned num_threads = opts.jobs > 0 ? opts.jobs : (hw > 0 ? hw : 4u);
+    num_threads = static_cast<unsigned>(
+        std::min<size_t>(misses.size(), std::max(1u, num_threads)));
+    if (num_threads <= 1) {
+      for (size_t idx : misses) {
+        compile_one(idx);
+        if (failed.load()) break;
+      }
+    } else {
+      std::vector<std::thread> workers;
+      workers.reserve(num_threads);
+      for (unsigned t = 0; t < num_threads; ++t) {
+        workers.emplace_back([&]() {
+          while (!failed.load()) {
+            size_t k = next_miss.fetch_add(1);
+            if (k >= misses.size()) break;
+            compile_one(misses[k]);
+          }
+        });
+      }
+      for (auto &w : workers) w.join();
+    }
+  }
+
+  if (failed.load()) {
+    for (const auto &p : temp_objects_to_remove) {
+      std::error_code ec;
+      fs::remove(p, ec);
+    }
+    std::cerr << first_err;
+    return 1;
+  }
+
+  if (opts.mode == OutputMode::TypecheckOnly) return 0;
+
+  std::vector<std::string> objects;
+  objects.reserve(n);
+  for (const auto &u : units) objects.push_back(u.obj_path);
+
+  std::string out_exe = opts.output_path.empty() ? "a.out" : opts.output_path;
+  int link_rc = link_objects(opts, argv0, objects, out_exe);
+  for (const auto &p : temp_objects_to_remove) {
+    std::error_code ec;
+    fs::remove(p, ec);
+  }
+  if (link_rc != 0) {
+    std::cerr << "awlc: linker failed with exit code " << link_rc << "\n";
+    return 1;
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -186,15 +690,20 @@ int main(int argc, char **argv) {
               << opts.target_triple << ")\n";
     return 0;
   }
-  if (opts.input_path.empty()) {
+  if (opts.input_paths.empty()) {
     std::cerr << "awlc: no input file\n";
     print_usage(std::cerr);
     return 1;
   }
 
+  if (opts.input_paths.size() > 1) {
+    return run_multifile_build(opts, argv[0]);
+  }
+
+  const std::string &input_path = opts.input_paths[0];
   awl::SourceManager sm;
   awl::LoadError load_err;
-  auto fid = sm.load_file(opts.input_path, &load_err);
+  auto fid = sm.load_file(input_path, &load_err);
   if (!fid.has_value()) {
     std::cerr << "awlc: error: " << load_err.message << "\n";
     return 1;
@@ -313,7 +822,6 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  // Executable mode: emit native Mach-O .o then link against libawl_runtime.a
   std::string out_exe = opts.output_path.empty() ? "a.out" : opts.output_path;
   std::string tmp_obj = out_exe + ".awl_tmp_" + std::to_string(getpid()) + ".o";
   cg_opts.emit = awl::EmitKind::Object;
@@ -323,40 +831,7 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  std::string sdk = opts.sdk_path.empty() ? discover_macos_sdk() : opts.sdk_path;
-  std::string rt = opts.runtime_lib.empty() ? discover_runtime_lib(argv[0]) : opts.runtime_lib;
-
-  std::vector<std::string> link_cmd = {
-      "/usr/bin/clang", "-arch", "arm64", "-Wl,-dead_strip",
-  };
-  if (!sdk.empty()) {
-    link_cmd.push_back("-isysroot");
-    link_cmd.push_back(sdk);
-  }
-  link_cmd.push_back(tmp_obj);
-  for (const auto &xo : opts.extra_objects) link_cmd.push_back(xo);
-  if (!rt.empty()) link_cmd.push_back(rt);
-  if (opts.link_objc) {
-#ifdef AWL_DEFAULT_OBJC_RUNTIME_LIB
-    std::error_code ec_o;
-    if (std::filesystem::exists(AWL_DEFAULT_OBJC_RUNTIME_LIB, ec_o)) {
-      link_cmd.push_back(AWL_DEFAULT_OBJC_RUNTIME_LIB);
-    }
-#endif
-    link_cmd.push_back("-lobjc");
-    link_cmd.push_back("-framework");
-    link_cmd.push_back("Foundation");
-    link_cmd.push_back("-framework");
-    link_cmd.push_back("AppKit");
-  }
-  for (const auto &fw : opts.frameworks) {
-    link_cmd.push_back("-framework");
-    link_cmd.push_back(fw);
-  }
-  link_cmd.push_back("-o");
-  link_cmd.push_back(out_exe);
-
-  int link_rc = run_subprocess(link_cmd);
+  int link_rc = link_objects(opts, argv[0], {tmp_obj}, out_exe);
   std::error_code rm_ec;
   std::filesystem::remove(tmp_obj, rm_ec);
   if (link_rc != 0) {
