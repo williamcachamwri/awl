@@ -79,4 +79,14 @@ if(AWL_ENABLE_LLVM AND APPLE)
             "$<TARGET_FILE:awl_objc_runtime>"
             "$<TARGET_FILE:awl-verify>"
   )
+
+  add_test(
+    NAME awl_tools_integration
+    COMMAND "${CMAKE_SOURCE_DIR}/scripts/run-tools-tests"
+            "$<TARGET_FILE:awl>"
+            "$<TARGET_FILE:awlc>"
+            "$<TARGET_FILE:awl-fmt>"
+            "$<TARGET_FILE:awl-abi>"
+            "$<TARGET_FILE:awl-lsp>"
+  )
 endif()

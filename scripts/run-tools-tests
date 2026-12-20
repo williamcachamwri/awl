@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+AWL="$1"
+AWLC="$2"
+AWL_FMT="$3"
+AWL_ABI="$4"
+AWL_LSP="$5"
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+# 1. awl-fmt: format, --check, --write, idempotence, and syntax-error refusal
+cat > "$TMP/messy.awl" << 'EOF'
+
+
+func   calc(x: Int64) -> Int64 {
+      let y = x + 1
+  if y > 0 {
+return y
+}
+    return 0
+}
+
+
+EOF
+if "$AWL_FMT" --check "$TMP/messy.awl" >/dev/null 2>&1; then
+  echo "ERROR: awl-fmt --check accepted unformatted file" >&2
+  exit 1
+fi
+"$AWL_FMT" --write "$TMP/messy.awl"
+"$AWL_FMT" --check "$TMP/messy.awl"
+cp "$TMP/messy.awl" "$TMP/once.awl"
+"$AWL_FMT" --write "$TMP/messy.awl"
+cmp -s "$TMP/once.awl" "$TMP/messy.awl"
+
+cat > "$TMP/broken.awl" << 'EOF'
+func broken( {
+EOF
+if "$AWL_FMT" "$TMP/broken.awl" >/dev/null 2>&1; then
+  echo "ERROR: awl-fmt formatted file with syntax errors" >&2
+  exit 1
+fi
+echo "PASS awl-fmt formatting, idempotence, --check, and syntax-error refusal"
+
+# 2. awl-abi: ARM64 layout JSON/text and Mach-O binary inspection
+"$AWL_ABI" --layout "$REPO_ROOT/tests/abi/awl_abi_exports.awl" | grep -q "Awl ARM64 ABI Layout Report"
+"$AWL_ABI" --layout "$REPO_ROOT/tests/abi/awl_abi_exports.awl" --json | grep -q '"abi": "awl-arm64-apple-v1"'
+"$AWLC" -O2 "$REPO_ROOT/examples/appkit-window/main.awl" -o "$TMP/appkit_check"
+"$AWL_ABI" --inspect "$TMP/appkit_check" | grep -q "Swift runtime linkage: NONE (OK)"
+echo "PASS awl-abi --layout (--json) and --inspect Mach-O verification"
+
+# 3. awl-lsp: live stdio JSON-RPC 2.0 session (initialize, didOpen, didChange, documentSymbol, hover, shutdown, exit)
+python3 - "$AWL_LSP" << 'PY'
+import json, subprocess, sys
+
+lsp = sys.argv[1]
+proc = subprocess.Popen([lsp], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+def send(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    proc.stdin.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    proc.stdin.flush()
+
+def recv():
+    headers = {}
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            raise RuntimeError("EOF from awl-lsp")
+        s = line.decode("ascii").strip()
+        if s == "":
+            break
+        k, v = s.split(":", 1)
+        headers[k.lower()] = v.strip()
+    n = int(headers["content-length"])
+    data = proc.stdout.read(n)
+    return json.loads(data.decode("utf-8"))
+
+send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+init_resp = recv()
+assert init_resp["id"] == 1
+assert init_resp["result"]["serverInfo"]["name"] == "awl-lsp"
+
+send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+
+# Open broken document -> expect S0018 type mismatch diagnostic
+uri = "file:///tmp/lsp_test.awl"
+send({
+    "jsonrpc": "2.0",
+    "method": "textDocument/didOpen",
+    "params": {"textDocument": {"uri": uri, "languageId": "awl", "version": 1,
+                                "text": "func add(a: Int64) -> Int64 {\n  return true\n}\n"}}
+})
+diag1 = recv()
+assert diag1["method"] == "textDocument/publishDiagnostics"
+assert len(diag1["params"]["diagnostics"]) >= 1
+assert diag1["params"]["diagnostics"][0]["code"] == "S0018"
+
+# Fix document -> expect 0 diagnostics
+send({
+    "jsonrpc": "2.0",
+    "method": "textDocument/didChange",
+    "params": {
+        "textDocument": {"uri": uri, "version": 2},
+        "contentChanges": [{"text": "func add(a: Int64) -> Int64 {\n  return a + 1\n}\n"}]
+    }
+})
+diag2 = recv()
+assert diag2["method"] == "textDocument/publishDiagnostics"
+assert diag2["params"]["diagnostics"] == []
+
+# Document symbols
+send({"jsonrpc": "2.0", "id": 2, "method": "textDocument/documentSymbol",
+      "params": {"textDocument": {"uri": uri}}})
+syms = recv()
+assert syms["id"] == 2
+assert len(syms["result"]) == 1 and syms["result"][0]["name"] == "add"
+
+# Hover
+send({"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover",
+      "params": {"textDocument": {"uri": uri}, "position": {"line": 0, "character": 6}}})
+hov = recv()
+assert hov["id"] == 3
+assert "func add" in hov["result"]["contents"]["value"]
+
+send({"jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": None})
+sh = recv()
+assert sh["id"] == 4
+send({"jsonrpc": "2.0", "method": "exit", "params": None})
+rc = proc.wait(timeout=5)
+assert rc == 0, f"awl-lsp exited with {rc}"
+print("PASS awl-lsp live stdio JSON-RPC session (diagnostics, documentSymbol, hover, shutdown)")
+PY
+
+# 4. awl CLI lifecycle: doctor, init, check, verify, build, run, bundle (.app + plutil + codesign), clean
+"$AWL" doctor | grep -q "status:     READY"
+"$AWL" init "$TMP/demo"
+(
+  cd "$TMP/demo"
+  "$AWL" fmt --check src/main.awl
+  "$AWL" check
+  "$AWL" verify | grep -q "verified 1 function"
+  "$AWL" build
+  "$AWL" run | grep -q "42"
+  "$AWL" clean
+  [ ! -d build ]
+)
+"$AWL" bundle "$REPO_ROOT/examples/appkit-window/main.awl" \
+  --name AwlWindowDemo --id org.awl-lang.WindowDemo -o "$TMP/AwlWindowDemo.app"
+plutil -lint "$TMP/AwlWindowDemo.app/Contents/Info.plist" >/dev/null
+codesign --verify --strict "$TMP/AwlWindowDemo.app"
+"$AWL_ABI" --inspect "$TMP/AwlWindowDemo.app/Contents/MacOS/AwlWindowDemo" | grep -q "Swift runtime linkage: NONE (OK)"
+"$TMP/AwlWindowDemo.app/Contents/MacOS/AwlWindowDemo" | grep -q "PASS Awl native AppKit window probe"
+echo "PASS awl CLI lifecycle and signed macOS .app bundle verification"

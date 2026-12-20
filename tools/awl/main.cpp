@@ -55,17 +55,34 @@ std::string find_awlc(const char *argv0) {
   return "";
 }
 
+std::string find_tool(const char *argv0, const char *tool_name,
+                      const char *fallback_macro) {
+  std::error_code ec;
+  fs::path exe = fs::weakly_canonical(fs::path(argv0), ec);
+  if (!ec) {
+    fs::path sibling = exe.parent_path() / tool_name;
+    if (fs::exists(sibling, ec)) return sibling.string();
+    fs::path rel = exe.parent_path().parent_path() / tool_name / tool_name;
+    if (fs::exists(rel, ec)) return rel.string();
+  }
+  if (fallback_macro && fs::exists(fallback_macro, ec)) return fallback_macro;
+  return "";
+}
+
 void print_usage() {
   std::cout << "Usage: awl <command> [options]\n"
             << "Implemented commands:\n"
-            << "  version                Show toolchain version\n"
-            << "  doctor                 Inspect compiler, LLVM, and Apple SDK health\n"
-            << "  init <dir>             Create a minimal Awl project\n"
-            << "  check [file.awl]       Typecheck, ownership-check, and verify\n"
-            << "  verify [file.awl]      Run formal verification and report obligations\n"
-            << "  build [file.awl] ...   Compile native ARM64 Mach-O executable\n"
-            << "  run [file.awl] ...     Build and execute native ARM64 executable\n"
-            << "  clean                  Remove build/ inside an Awl project\n";
+            << "  version                     Show toolchain version\n"
+            << "  doctor                      Inspect compiler, LLVM, and Apple SDK health\n"
+            << "  init <dir>                  Create a minimal Awl project\n"
+            << "  check [file.awl]            Typecheck, ownership-check, and verify\n"
+            << "  verify [file.awl]           Run formal verification and report obligations\n"
+            << "  fmt [options] <file.awl>    Format Awl source canonically (via awl-fmt)\n"
+            << "  abi [options]               Inspect ARM64 type layout or Mach-O linkage\n"
+            << "  build [file.awl] ...        Compile native ARM64 Mach-O executable\n"
+            << "  bundle <file.awl> --name N  Build signed macOS .app bundle\n"
+            << "  run [file.awl] ...          Build and execute native ARM64 executable\n"
+            << "  clean                       Remove build/ inside an Awl project\n";
 }
 
 int cmd_doctor(const std::string &awlc) {
@@ -156,6 +173,26 @@ int main(int argc, char **argv) {
     }
     return cmd_init(argv[2]);
   }
+  if (cmd == "fmt") {
+    std::string fmt = find_tool(argv[0], "awl-fmt", AWL_DEFAULT_AWL_FMT);
+    if (fmt.empty()) {
+      std::cerr << "awl fmt: cannot locate awl-fmt executable\n";
+      return 1;
+    }
+    std::vector<std::string> args = {fmt};
+    for (int i = 2; i < argc; ++i) args.emplace_back(argv[i]);
+    return run_cmd(args);
+  }
+  if (cmd == "abi") {
+    std::string abi = find_tool(argv[0], "awl-abi", AWL_DEFAULT_AWL_ABI);
+    if (abi.empty()) {
+      std::cerr << "awl abi: cannot locate awl-abi executable\n";
+      return 1;
+    }
+    std::vector<std::string> args = {abi};
+    for (int i = 2; i < argc; ++i) args.emplace_back(argv[i]);
+    return run_cmd(args);
+  }
   if (cmd == "clean") {
     if (!fs::exists("awl.toml")) {
       std::cerr << "awl clean: refusing to clean outside an Awl project (missing awl.toml)\n";
@@ -182,6 +219,96 @@ int main(int argc, char **argv) {
       return 1;
     }
     return run_cmd({awlc, cmd == "verify" ? "--verify-only" : "--typecheck", src});
+  }
+
+  if (cmd == "bundle") {
+    std::string src;
+    std::string app_name = "AwlApp";
+    std::string bundle_id;
+    std::string out_app;
+    std::vector<std::string> extra_flags;
+    for (int i = 2; i < argc; ++i) {
+      std::string a = argv[i];
+      if (a == "--name" && i + 1 < argc) {
+        app_name = argv[++i];
+      } else if (a == "--id" && i + 1 < argc) {
+        bundle_id = argv[++i];
+      } else if (a == "-o" && i + 1 < argc) {
+        out_app = argv[++i];
+      } else if (!a.empty() && a[0] == '-') {
+        extra_flags.push_back(a);
+        if ((a == "-framework" || a == "--sdk" || a == "--target" || a == "--runtime-lib") &&
+            i + 1 < argc) {
+          extra_flags.push_back(argv[++i]);
+        }
+      } else if (src.empty()) {
+        src = a;
+      }
+    }
+    src = resolve_source(src);
+    if (src.empty()) {
+      std::cerr << "awl bundle: no .awl file specified and src/main.awl not found\n";
+      return 1;
+    }
+    if (bundle_id.empty()) bundle_id = "org.awl-lang." + app_name;
+    if (out_app.empty()) out_app = "build/" + app_name + ".app";
+    fs::path app_root(out_app);
+    fs::path contents = app_root / "Contents";
+    fs::path macos_dir = contents / "MacOS";
+    fs::path res_dir = contents / "Resources";
+    std::error_code ec;
+    fs::create_directories(macos_dir, ec);
+    fs::create_directories(res_dir, ec);
+    if (ec) {
+      std::cerr << "awl bundle: failed creating bundle dirs: " << ec.message() << "\n";
+      return 1;
+    }
+    fs::path exe_path = macos_dir / app_name;
+    std::vector<std::string> build_cmd = {awlc, "-O2"};
+    for (const auto &f : extra_flags) build_cmd.push_back(f);
+    build_cmd.push_back(src);
+    build_cmd.push_back("-o");
+    build_cmd.push_back(exe_path.string());
+    int brc = run_cmd(build_cmd);
+    if (brc != 0) return brc;
+
+    {
+      std::ofstream pf(contents / "Info.plist", std::ios::binary | std::ios::trunc);
+      pf << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+         << "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+         << "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+         << "<plist version=\"1.0\">\n"
+         << "<dict>\n"
+         << "  <key>CFBundleDevelopmentRegion</key>\n"
+         << "  <string>en</string>\n"
+         << "  <key>CFBundleExecutable</key>\n"
+         << "  <string>" << app_name << "</string>\n"
+         << "  <key>CFBundleIdentifier</key>\n"
+         << "  <string>" << bundle_id << "</string>\n"
+         << "  <key>CFBundleInfoDictionaryVersion</key>\n"
+         << "  <string>6.0</string>\n"
+         << "  <key>CFBundleName</key>\n"
+         << "  <string>" << app_name << "</string>\n"
+         << "  <key>CFBundlePackageType</key>\n"
+         << "  <string>APPL</string>\n"
+         << "  <key>CFBundleShortVersionString</key>\n"
+         << "  <string>0.1.0</string>\n"
+         << "  <key>CFBundleVersion</key>\n"
+         << "  <string>1</string>\n"
+         << "  <key>LSMinimumSystemVersion</key>\n"
+         << "  <string>15.0</string>\n"
+         << "  <key>NSHighResolutionCapable</key>\n"
+         << "  <true/>\n"
+         << "</dict>\n"
+         << "</plist>\n";
+    }
+    int src_rc = run_cmd({"/usr/bin/codesign", "--force", "--sign", "-", app_root.string()});
+    if (src_rc != 0) {
+      std::cerr << "awl bundle: codesign failed with exit code " << src_rc << "\n";
+      return 1;
+    }
+    std::cout << "Bundled and ad-hoc signed " << app_root.string() << "\n";
+    return 0;
   }
 
   if (cmd == "build" || cmd == "run") {
