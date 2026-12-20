@@ -270,6 +270,11 @@ std::optional<Lin> linearize(const Term &t, int depth) {
       return out;
     }
     case TermKind::BinOp: {
+      if (t.op == BinaryOp::Div || t.op == BinaryOp::Rem) {
+        Lin l;
+        l.c["#" + t.str()] = 1;
+        return l;
+      }
       if (t.op != BinaryOp::Add && t.op != BinaryOp::Sub && t.op != BinaryOp::Mul) {
         return std::nullopt;
       }
@@ -387,6 +392,20 @@ struct PathState {
             I128 q4 = a->hi / b->hi;
             return Interval{std::min({q1, q2, q3, q4}),
                             std::max({q1, q2, q3, q4})};
+          }
+          case BinaryOp::Rem: {
+            if (b->contains(0)) return std::nullopt;
+            I128 abs_lo = b->lo < 0 ? -b->lo : b->lo;
+            I128 abs_hi = b->hi < 0 ? -b->hi : b->hi;
+            I128 max_b = std::max(abs_lo, abs_hi);
+            I128 bound = max_b - 1;
+            if (a->lo >= 0) {
+              return Interval{0, std::min(a->hi, bound)};
+            }
+            if (a->hi <= 0) {
+              return Interval{std::max(a->lo, -bound), 0};
+            }
+            return Interval{-bound, bound};
           }
           default:
             return std::nullopt;
@@ -797,10 +816,18 @@ class FuncVerifier {
     }
     switch (op) {
       case BinaryOp::Add: case BinaryOp::Sub: case BinaryOp::Mul:
-      case BinaryOp::Div: case BinaryOp::Rem:
       case BinaryOp::Eq: case BinaryOp::Ne: case BinaryOp::Lt: case BinaryOp::Le:
       case BinaryOp::Gt: case BinaryOp::Ge: case BinaryOp::LogAnd: case BinaryOp::LogOr:
         return Term::make_bin(op, std::move(l), std::move(r));
+      case BinaryOp::Div: case BinaryOp::Rem: {
+        Term t = Term::make_bin(op, std::move(l), std::move(r));
+        if (t.kind == TermKind::BinOp) {
+          if (auto iv = st.eval_interval(t)) {
+            st.tighten("#" + t.str(), iv->lo, iv->hi);
+          }
+        }
+        return t;
+      }
       default:
         // Wrapping and bitwise operators are not modeled symbolically.
         return Term::make_unknown();
