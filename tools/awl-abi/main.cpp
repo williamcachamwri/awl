@@ -1,3 +1,7 @@
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <cstdio>
 #include <iostream>
 #include <sstream>
@@ -10,6 +14,8 @@
 #include "Sema.h"
 #include "SourceManager.h"
 #include "TypeSystem.h"
+
+extern char **environ;
 
 namespace {
 
@@ -27,13 +33,46 @@ std::string json_escape(std::string_view s) {
   return out;
 }
 
-std::string capture_shell(const std::string &cmd) {
-  FILE *p = popen(cmd.c_str(), "r");
-  if (!p) return "";
-  char buf[512];
+std::string capture_exec(const std::vector<std::string> &args, int *exit_code = nullptr) {
+  int fds[2];
+  if (pipe(fds) != 0) {
+    if (exit_code) *exit_code = -1;
+    return "";
+  }
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init(&actions);
+  posix_spawn_file_actions_addclose(&actions, fds[0]);
+  posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+  posix_spawn_file_actions_adddup2(&actions, fds[1], STDERR_FILENO);
+  posix_spawn_file_actions_addclose(&actions, fds[1]);
+
+  std::vector<char *> argv;
+  argv.reserve(args.size() + 1);
+  for (const auto &s : args) argv.push_back(const_cast<char *>(s.c_str()));
+  argv.push_back(nullptr);
+
+  pid_t pid = 0;
+  int rc = posix_spawn(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+  posix_spawn_file_actions_destroy(&actions);
+  close(fds[1]);
+  if (rc != 0) {
+    close(fds[0]);
+    if (exit_code) *exit_code = -1;
+    return "";
+  }
   std::string out;
-  while (fgets(buf, sizeof(buf), p)) out += buf;
-  pclose(p);
+  char buf[512];
+  ssize_t n = 0;
+  while ((n = read(fds[0], buf, sizeof(buf))) > 0) {
+    out.append(buf, static_cast<size_t>(n));
+  }
+  close(fds[0]);
+  int status = 0;
+  if (waitpid(pid, &status, 0) >= 0 && WIFEXITED(status)) {
+    if (exit_code) *exit_code = WEXITSTATUS(status);
+  } else if (exit_code) {
+    *exit_code = -1;
+  }
   return out;
 }
 
@@ -168,15 +207,10 @@ int cmd_layout(const std::string &path, bool json_mode) {
 }
 
 int cmd_inspect(const std::string &bin_path) {
-  std::string quoted = "'" + bin_path + "'";
-  for (char c : bin_path) {
-    if (c == '\'' || c == '\n' || c == '\r' || c == '\0') {
-      std::cerr << "awl-abi: invalid character in binary path\n";
-      return 1;
-    }
-  }
-  std::string libs = capture_shell("/usr/bin/otool -L " + quoted + " 2>&1");
-  if (libs.empty() || libs.find("is not an object file") != std::string::npos ||
+  int rc_libs = -1;
+  std::string libs = capture_exec({"/usr/bin/otool", "-L", bin_path}, &rc_libs);
+  if (rc_libs != 0 || libs.empty() ||
+      libs.find("is not an object file") != std::string::npos ||
       libs.find("can't open file") != std::string::npos) {
     std::cerr << "awl-abi: cannot inspect Mach-O binary '" << bin_path << "'\n"
               << libs;
@@ -189,8 +223,22 @@ int cmd_inspect(const std::string &bin_path) {
       lower.find("/swift") != std::string::npos) {
     links_swift = true;
   }
-  std::string build_ver = capture_shell(
-      "/usr/bin/otool -l " + quoted + " 2>/dev/null | grep -A4 LC_BUILD_VERSION | head -n 5");
+  int rc_lc = -1;
+  std::string load_cmds = capture_exec({"/usr/bin/otool", "-l", bin_path}, &rc_lc);
+  std::string build_ver;
+  if (rc_lc == 0) {
+    std::istringstream iss(load_cmds);
+    std::string line;
+    int capture_left = 0;
+    while (std::getline(iss, line)) {
+      if (line.find("LC_BUILD_VERSION") != std::string::npos) capture_left = 5;
+      if (capture_left > 0) {
+        build_ver += line + "\n";
+        --capture_left;
+        if (capture_left == 0) break;
+      }
+    }
+  }
 
   std::cout << "Mach-O ABI Inspection: " << bin_path << "\n";
   if (!build_ver.empty()) {

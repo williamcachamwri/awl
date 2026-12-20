@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+AWLC="$1"
+SOURCE="${2:-}"
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -z "$SOURCE" ]; then
+  SOURCE="$REPO_ROOT/tests/abi/generics_e2e.awl"
+fi
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+"$AWLC" -O2 --emit-ir "$SOURCE" > "$TMP/ir1.txt"
+"$AWLC" -O2 --emit-ir "$SOURCE" > "$TMP/ir2.txt"
+cmp -s "$TMP/ir1.txt" "$TMP/ir2.txt"
+
+"$AWLC" -O2 --emit-llvm "$SOURCE" -o "$TMP/ll1.ll"
+"$AWLC" -O2 --emit-llvm "$SOURCE" -o "$TMP/ll2.ll"
+cmp -s "$TMP/ll1.ll" "$TMP/ll2.ll"
+
+"$AWLC" -O2 --emit-object "$SOURCE" -o "$TMP/obj1.o"
+"$AWLC" -O2 --emit-object "$SOURCE" -o "$TMP/obj2.o"
+H1="$(shasum -a 256 "$TMP/obj1.o" | awk '{print $1}')"
+H2="$(shasum -a 256 "$TMP/obj2.o" | awk '{print $1}')"
+if [ "$H1" != "$H2" ]; then
+  echo "FAIL: non-deterministic Mach-O object output: $H1 vs $H2" >&2
+  exit 1
+fi
+echo "PASS reproducible build check (Awl IR, LLVM IR, Mach-O .o SHA-256=$H1)"

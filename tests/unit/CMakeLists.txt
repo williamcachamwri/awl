@@ -89,4 +89,11 @@ if(AWL_ENABLE_LLVM AND APPLE)
             "$<TARGET_FILE:awl-abi>"
             "$<TARGET_FILE:awl-lsp>"
   )
+
+  add_test(
+    NAME awl_compiler_regression
+    COMMAND "${CMAKE_SOURCE_DIR}/scripts/run-regression-tests"
+            "$<TARGET_FILE:awlc>"
+            "$<TARGET_FILE:awl_runtime>"
+  )
 endif()

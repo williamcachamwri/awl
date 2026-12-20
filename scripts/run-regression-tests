@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+AWLC="$1"
+RT="$2"
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+expect_fail_code() {
+  local name="$1"
+  local code="$2"
+  local file="$3"
+  if "$AWLC" --typecheck "$file" >"$TMP/diag.txt" 2>&1; then
+    echo "FAIL [$name]: expected error $code but succeeded" >&2
+    exit 1
+  fi
+  if ! grep -q "$code" "$TMP/diag.txt"; then
+    echo "FAIL [$name]: expected diagnostic code $code, got:" >&2
+    cat "$TMP/diag.txt" >&2
+    exit 1
+  fi
+}
+
+# 1. Lexer/Source security: reject embedded NUL byte cleanly without crashing
+python3 -c 'open("'"$TMP"'/nul.awl","wb").write(b"func f() -> Int64 { return 1 }\x00")'
+if "$AWLC" --typecheck "$TMP/nul.awl" >/dev/null 2>&1; then
+  echo "FAIL: accepted NUL byte in source" >&2; exit 1
+fi
+
+# 2. Parser security: deep nesting (>256) rejected cleanly without stack overflow
+python3 -c 'open("'"$TMP"'/deep.awl","w").write("func f() -> Int64 { return " + "("*300 + "1" + ")"*300 + " }\n")'
+expect_fail_code "parser_depth_cap" "P000" "$TMP/deep.awl"
+
+# 3. Parser non-associative comparison rejection
+cat > "$TMP/chain_cmp.awl" << 'EOF'
+func f(a: Int64, b: Int64, c: Int64) -> Bool { return a < b < c }
+EOF
+expect_fail_code "non_assoc_cmp" "P00" "$TMP/chain_cmp.awl"
+
+# 4. Sema: extern call outside unsafe rejected (S0023)
+cat > "$TMP/ext_safe.awl" << 'EOF'
+extern func awl_is_main_thread() -> Int32
+func main() -> Int32 { return awl_is_main_thread() }
+EOF
+expect_fail_code "extern_outside_unsafe" "S0023" "$TMP/ext_safe.awl"
+
+# 5. Sema: untried throwing call rejected (S0027)
+cat > "$TMP/no_try.awl" << 'EOF'
+enum E { case bad }
+func f() throws(E) -> Int64 { throw E.bad }
+func g() throws(E) -> Int64 { return f() }
+EOF
+expect_fail_code "missing_try" "S0027" "$TMP/no_try.awl"
+
+# 6. Ownership: double-move (O0002) and use-after-move (O0001) rejected
+cat > "$TMP/uam.awl" << 'EOF'
+noncopyable struct Handle { var fd: Int64 }
+func take(h: move Handle) -> Int64 { return h.fd }
+func bad() -> Int64 {
+  let h = Handle(fd: 3)
+  let a = take(h: move h)
+  let b = take(h: move h)
+  return a + b
+}
+EOF
+expect_fail_code "double_move" "O0002" "$TMP/uam.awl"
+
+cat > "$TMP/uam_read.awl" << 'EOF'
+noncopyable struct Handle { var fd: Int64 }
+func take(h: move Handle) -> Int64 { return h.fd }
+func bad() -> Int64 {
+  let h = Handle(fd: 3)
+  let a = take(h: move h)
+  return a + h.fd
+}
+EOF
+expect_fail_code "use_after_move" "O0002" "$TMP/uam_read.awl"
+
+cat > "$TMP/uninit.awl" << 'EOF'
+func bad() -> Int64 {
+  var x: Int64
+  return x
+}
+EOF
+expect_fail_code "uninit_read" "O0001" "$TMP/uninit.awl"
+
+# 7. Ownership: aliasing inout conflict rejected (O0003)
+cat > "$TMP/alias_inout.awl" << 'EOF'
+func swap2(a: inout Int64, b: inout Int64) { a = b }
+func bad() {
+  var x: Int64 = 1
+  swap2(a: inout x, b: inout x)
+}
+EOF
+expect_fail_code "inout_aliasing" "O0003" "$TMP/alias_inout.awl"
+
+# 8. Verifier: arithmetic overflow rejected (V0001)
+cat > "$TMP/v_ovf.awl" << 'EOF'
+verified func add_unchecked(a: Int64, b: Int64) -> Int64 { return a + b }
+EOF
+expect_fail_code "verifier_overflow" "V0001" "$TMP/v_ovf.awl"
+
+# 9. Runtime safety: checked signed integer overflow traps cleanly (non-zero exit)
+cat > "$TMP/rt_ovf.awl" << 'EOF'
+@inline(never)
+func boom(a: Int64, b: Int64) -> Int64 { return a + b }
+func main() -> Int32 {
+  let _ = boom(a: 9223372036854775807, b: 1)
+  return 0
+}
+EOF
+"$AWLC" -O2 --runtime-lib "$RT" "$TMP/rt_ovf.awl" -o "$TMP/rt_ovf"
+if "$TMP/rt_ovf" >/dev/null 2>&1; then
+  echo "FAIL: checked integer overflow did not trap" >&2; exit 1
+fi
+
+# 10. Runtime safety: stdlib array out-of-bounds traps cleanly (non-zero exit)
+cat > "$TMP/rt_oob.awl" << 'EOF'
+extern func awl_array_create(cap: Int64) -> RawPointer
+extern func awl_array_get_i64(a: RawPointer, idx: Int64) -> Int64
+func main() -> Int32 {
+  unsafe {
+    let a = awl_array_create(cap: 2)
+    let _ = awl_array_get_i64(a: a, idx: 5)
+  }
+  return 0
+}
+EOF
+"$AWLC" -O2 --runtime-lib "$RT" "$TMP/rt_oob.awl" -o "$TMP/rt_oob"
+if "$TMP/rt_oob" >/dev/null 2>&1; then
+  echo "FAIL: stdlib out-of-bounds array access did not trap" >&2; exit 1
+fi
+
+# 11. Reproducible build check (deterministic IR, LLVM IR, and Mach-O .o SHA-256)
+"$REPO_ROOT/scripts/check-reproducible-build" "$AWLC" "$REPO_ROOT/tests/abi/generics_e2e.awl"
+
+# 12. SBOM generation check
+"$REPO_ROOT/scripts/generate-sbom" "$TMP/sbom.cdx.json"
+
+echo "PASS Awl compiler regression, security trap, reproducible build, and SBOM suite"

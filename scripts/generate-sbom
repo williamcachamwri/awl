@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+OUT="${1:-$REPO_ROOT/build/sbom.cdx.json}"
+mkdir -p "$(dirname "$OUT")"
+
+GIT_REV="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+LLVM_VER="$("$REPO_ROOT/build/release/compiler/driver/awlc" --version 2>/dev/null | sed -n 's/.*LLVM \([^,]*\).*/\1/p' || echo "23.1.7")"
+TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+cat > "$OUT" << EOF
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "metadata": {
+    "timestamp": "$TIMESTAMP",
+    "component": {
+      "type": "application",
+      "name": "awl-toolchain",
+      "version": "0.1.0-alpha",
+      "description": "Awl native application programming language compiler, runtime, verifier, and developer toolchain",
+      "licenses": [{"license": {"id": "Apache-2.0"}}],
+      "properties": [
+        {"name": "awl:git-commit", "value": "$GIT_REV"},
+        {"name": "awl:rust-dependencies", "value": "none"},
+        {"name": "awl:zig-dependencies", "value": "none"},
+        {"name": "awl:swiftc-bootstrap", "value": "none"}
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "name": "llvm",
+      "version": "$LLVM_VER",
+      "licenses": [{"license": {"id": "Apache-2.0"}}],
+      "description": "LLVM backend and libclang Apple SDK importer"
+    },
+    {
+      "type": "library",
+      "name": "awl-runtime",
+      "version": "0.1.0-alpha",
+      "licenses": [{"license": {"id": "Apache-2.0"}}],
+      "description": "C17 core traps, atomic ARC object runtime, libdispatch concurrency, and checked stdlib"
+    },
+    {
+      "type": "library",
+      "name": "awl-objc-runtime",
+      "version": "0.1.0-alpha",
+      "licenses": [{"license": {"id": "Apache-2.0"}}],
+      "description": "Public-ABI Objective-C++ bridge dynamically linked to /usr/lib/libobjc.A.dylib"
+    },
+    {
+      "type": "application",
+      "name": "awlc",
+      "version": "0.1.0-alpha",
+      "licenses": [{"license": {"id": "Apache-2.0"}}],
+      "description": "Independent C++20 native Awl compiler"
+    },
+    {
+      "type": "application",
+      "name": "awl-verify",
+      "version": "0.1.0-alpha",
+      "licenses": [{"license": {"id": "Apache-2.0"}}],
+      "description": "Standalone formal verification and proof-cache CLI"
+    },
+    {
+      "type": "application",
+      "name": "awl-fmt",
+      "version": "0.1.0-alpha",
+      "licenses": [{"license": {"id": "Apache-2.0"}}],
+      "description": "Canonical syntax-checked Awl source formatter"
+    },
+    {
+      "type": "application",
+      "name": "awl-abi",
+      "version": "0.1.0-alpha",
+      "licenses": [{"license": {"id": "Apache-2.0"}}],
+      "description": "ARM64 ABI layout inspector and Mach-O linkage verifier"
+    },
+    {
+      "type": "application",
+      "name": "awl-lsp",
+      "version": "0.1.0-alpha",
+      "licenses": [{"license": {"id": "Apache-2.0"}}],
+      "description": "Awl Language Server Protocol (LSP 3.17) server"
+    }
+  ]
+}
+EOF
+python3 -m json.tool "$OUT" >/dev/null
+echo "Generated valid CycloneDX 1.5 SBOM at $OUT"
