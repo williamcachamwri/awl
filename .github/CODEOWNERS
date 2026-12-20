@@ -1,0 +1,11 @@
+# Ownership of security- and soundness-critical Awl subsystems.
+# Update team handles when repository collaborators are configured.
+
+/compiler/ownership/      @williamcachamwri
+/compiler/lifetime/       @williamcachamwri
+/compiler/verification/   @williamcachamwri
+/compiler/optimizer/      @williamcachamwri
+/compiler/interop/        @williamcachamwri
+/runtime/                 @williamcachamwri
+/.github/                 @williamcachamwri
+/scripts/                 @williamcachamwri
