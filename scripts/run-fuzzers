@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LLVM_BIN="/opt/homebrew/opt/llvm/bin"
+SDK="$(xcrun --sdk macosx --show-sdk-path)"
+OUT_DIR="$REPO_ROOT/build/fuzz"
+RUNS="${1:-3000}"
+
+if [ ! -x "$LLVM_BIN/clang++" ]; then
+  echo "error: Homebrew LLVM clang++ not found at $LLVM_BIN/clang++" >&2
+  exit 1
+fi
+
+mkdir -p "$OUT_DIR/corpus"
+
+# Seed corpus with real Awl programs
+cp "$REPO_ROOT/examples/appkit-window/main.awl" "$OUT_DIR/corpus/appkit.awl"
+cp "$REPO_ROOT/tests/abi/awl_abi_exports.awl" "$OUT_DIR/corpus/abi.awl"
+cp "$REPO_ROOT/benchmarks/awl-equivalent/02_arith_loop.awl" "$OUT_DIR/corpus/primes.awl"
+
+"$LLVM_BIN/clang++" -std=c++20 -O1 -g -isysroot "$SDK" \
+  -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
+  -I"$REPO_ROOT/compiler/source" \
+  -I"$REPO_ROOT/compiler/diagnostics" \
+  -I"$REPO_ROOT/compiler/lexer" \
+  -I"$REPO_ROOT/compiler/ast" \
+  -I"$REPO_ROOT/compiler/parser" \
+  -I"$REPO_ROOT/compiler/types" \
+  -I"$REPO_ROOT/compiler/sema" \
+  -I"$REPO_ROOT/compiler/ownership" \
+  -I"$REPO_ROOT/compiler/verification" \
+  -I"$REPO_ROOT/compiler/ir" \
+  -I"$REPO_ROOT/compiler/optimizer" \
+  "$REPO_ROOT/tests/fuzz/fuzz_pipeline.cpp" \
+  "$REPO_ROOT/compiler/source/SourceManager.cpp" \
+  "$REPO_ROOT/compiler/diagnostics/DiagnosticEngine.cpp" \
+  "$REPO_ROOT/compiler/lexer/Lexer.cpp" \
+  "$REPO_ROOT/compiler/ast/AstPrinter.cpp" \
+  "$REPO_ROOT/compiler/parser/Parser.cpp" \
+  "$REPO_ROOT/compiler/types/TypeSystem.cpp" \
+  "$REPO_ROOT/compiler/sema/Sema.cpp" \
+  "$REPO_ROOT/compiler/ownership/OwnershipChecker.cpp" \
+  "$REPO_ROOT/compiler/verification/Verifier.cpp" \
+  "$REPO_ROOT/compiler/ir/AwlIR.cpp" \
+  "$REPO_ROOT/compiler/optimizer/Optimizer.cpp" \
+  -o "$OUT_DIR/fuzz_pipeline"
+
+"$OUT_DIR/fuzz_pipeline" "$OUT_DIR/corpus" \
+  -runs="$RUNS" -max_len=4096 -timeout=5 -artifact_prefix="$OUT_DIR/"
