@@ -139,8 +139,96 @@ int cmd_init(const std::string &dir) {
   return 0;
 }
 
+struct AwlManifest {
+  bool loaded = false;
+  std::string name;
+  std::string bundle_id;
+  std::string entry;
+  std::vector<std::string> sources;
+  std::vector<std::string> frameworks;
+  int opt_level = -1;
+  int harden_level = 0;
+  bool anti_debug = false;
+};
+
+std::string strip_toml_quotes(std::string s) {
+  auto trim = [](std::string &x) {
+    size_t b = 0;
+    while (b < x.size() && (x[b] == ' ' || x[b] == '\t' || x[b] == '\r')) ++b;
+    size_t e = x.size();
+    while (e > b && (x[e - 1] == ' ' || x[e - 1] == '\t' || x[e - 1] == '\r')) --e;
+    x = x.substr(b, e - b);
+  };
+  trim(s);
+  if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
+    return s.substr(1, s.size() - 2);
+  }
+  return s;
+}
+
+std::vector<std::string> parse_toml_string_array(const std::string &val) {
+  std::vector<std::string> out;
+  bool in_str = false;
+  std::string cur;
+  for (size_t i = 0; i < val.size(); ++i) {
+    char c = val[i];
+    if (c == '"') {
+      if (in_str) {
+        out.push_back(cur);
+        cur.clear();
+      }
+      in_str = !in_str;
+    } else if (in_str) {
+      cur.push_back(c);
+    }
+  }
+  return out;
+}
+
+AwlManifest load_manifest(const fs::path &path = "awl.toml") {
+  AwlManifest m;
+  std::ifstream in(path);
+  if (!in.is_open()) return m;
+  m.loaded = true;
+  std::string line;
+  while (std::getline(in, line)) {
+    // Strip inline comments outside quotes.
+    bool in_q = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+      if (line[i] == '"') in_q = !in_q;
+      else if (line[i] == '#' && !in_q) {
+        line = line.substr(0, i);
+        break;
+      }
+    }
+    size_t eq = line.find('=');
+    if (eq == std::string::npos) continue;
+    std::string k = strip_toml_quotes(line.substr(0, eq));
+    std::string v = strip_toml_quotes(line.substr(eq + 1));
+    if (k == "name") m.name = v;
+    else if (k == "bundle_id") m.bundle_id = v;
+    else if (k == "entry") m.entry = v;
+    else if (k == "sources") m.sources = parse_toml_string_array(line.substr(eq + 1));
+    else if (k == "frameworks") m.frameworks = parse_toml_string_array(line.substr(eq + 1));
+    else if (k == "opt_level") m.opt_level = std::atoi(v.c_str());
+    else if (k == "harden" && v == "true") {
+      if (m.harden_level < 2) m.harden_level = 2;
+    } else if (k == "harden_level") {
+      m.harden_level = std::atoi(v.c_str());
+    } else if (k == "anti_debug" && v == "true") {
+      m.anti_debug = true;
+    }
+  }
+  return m;
+}
+
 std::string resolve_source(const std::string &explicit_src) {
   if (!explicit_src.empty()) return explicit_src;
+  AwlManifest m = load_manifest();
+  if (m.loaded) {
+    if (!m.entry.empty() && fs::exists(m.entry)) return m.entry;
+    if (!m.sources.empty() && fs::exists(m.sources[0])) return m.sources[0];
+  }
   if (fs::exists("src/main.awl")) return "src/main.awl";
   return "";
 }
@@ -313,35 +401,64 @@ int main(int argc, char **argv) {
   }
 
   if (cmd == "build" || cmd == "run") {
-    std::string src;
+    AwlManifest manifest = load_manifest();
+    std::vector<std::string> srcs;
     std::string out_path;
     std::vector<std::string> extra_flags;
+    bool cli_set_harden = false;
+    bool cli_set_opt = false;
     for (int i = 2; i < argc; ++i) {
       std::string a = argv[i];
       if (a == "-o" && i + 1 < argc) {
         out_path = argv[++i];
       } else if (!a.empty() && a[0] == '-') {
+        if (a.rfind("--harden", 0) == 0) cli_set_harden = true;
+        if (a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3") cli_set_opt = true;
         extra_flags.push_back(a);
-        if ((a == "-framework" || a == "--sdk" || a == "--target") && i + 1 < argc) {
+        if ((a == "-framework" || a == "--sdk" || a == "--target" ||
+             a == "--runtime-lib" || a == "--harden-level" || a == "--harden-seed") &&
+            i + 1 < argc) {
           extra_flags.push_back(argv[++i]);
         }
-      } else if (src.empty()) {
-        src = a;
+      } else {
+        srcs.push_back(a);
       }
     }
-    src = resolve_source(src);
-    if (src.empty()) {
+    if (srcs.empty()) {
+      if (manifest.loaded && !manifest.sources.empty()) {
+        srcs = manifest.sources;
+      } else {
+        std::string single = resolve_source("");
+        if (!single.empty()) srcs.push_back(single);
+      }
+    }
+    if (srcs.empty()) {
       std::cerr << "awl " << cmd << ": no .awl file specified and src/main.awl not found\n";
       return 1;
     }
     if (out_path.empty()) {
       std::error_code ec;
       fs::create_directories("build", ec);
-      out_path = "build/app";
+      out_path = "build/" + (manifest.name.empty() ? std::string("app") : manifest.name);
     }
     std::vector<std::string> build_cmd = {awlc};
+    if (manifest.loaded) {
+      if (!cli_set_opt && manifest.opt_level >= 0) {
+        build_cmd.push_back("-O" + std::to_string(manifest.opt_level));
+      }
+      if (!cli_set_harden && manifest.harden_level > 0) {
+        build_cmd.push_back("--harden-level=" + std::to_string(manifest.harden_level));
+      }
+      if (!cli_set_harden && manifest.anti_debug) {
+        build_cmd.push_back("--harden-anti-debug");
+      }
+      for (const auto &fw : manifest.frameworks) {
+        build_cmd.push_back("-framework");
+        build_cmd.push_back(fw);
+      }
+    }
     for (const auto &f : extra_flags) build_cmd.push_back(f);
-    build_cmd.push_back(src);
+    for (const auto &s : srcs) build_cmd.push_back(s);
     build_cmd.push_back("-o");
     build_cmd.push_back(out_path);
 

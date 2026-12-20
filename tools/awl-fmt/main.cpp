@@ -89,6 +89,77 @@ BraceScan scan_line_structure(const std::string &trimmed, bool &in_block_comment
   return bs;
 }
 
+std::string normalize_inline_spacing(const std::string &trimmed, bool in_block_comment) {
+  if (in_block_comment) return trimmed;
+  std::string out;
+  out.reserve(trimmed.size() + 8);
+  bool in_str = false;
+  bool in_bc = false;
+  for (size_t i = 0; i < trimmed.size(); ++i) {
+    char c = trimmed[i];
+    char n = (i + 1 < trimmed.size()) ? trimmed[i + 1] : '\0';
+    if (in_bc) {
+      out.push_back(c);
+      if (c == '*' && n == '/') {
+        out.push_back(n);
+        ++i;
+        in_bc = false;
+      }
+      continue;
+    }
+    if (in_str) {
+      out.push_back(c);
+      if (c == '\\' && i + 1 < trimmed.size()) {
+        out.push_back(trimmed[++i]);
+      } else if (c == '"') {
+        in_str = false;
+      }
+      continue;
+    }
+    if (c == '/' && n == '/') {
+      out.append(trimmed.substr(i));
+      break;
+    }
+    if (c == '/' && n == '*') {
+      in_bc = true;
+      out.push_back(c);
+      out.push_back(n);
+      ++i;
+      continue;
+    }
+    if (c == '"') {
+      in_str = true;
+      out.push_back(c);
+      continue;
+    }
+    if (c == ' ' || c == '\t') {
+      if (!out.empty() && out.back() != ' ' && out.back() != '(' && out.back() != '[') {
+        out.push_back(' ');
+      }
+      continue;
+    }
+    if (c == ',') {
+      if (!out.empty() && out.back() == ' ') out.pop_back();
+      out.push_back(',');
+      if (n != '\0' && n != ' ' && n != '\t' && n != ')' && n != ']') {
+        out.push_back(' ');
+      }
+      continue;
+    }
+    if (c == '{' && !out.empty() && out.back() != ' ' && out.back() != '(' && out.back() != '[') {
+      out.push_back(' ');
+      out.push_back('{');
+      continue;
+    }
+    if ((c == ')' || c == ']') && !out.empty() && out.back() == ' ') {
+      out.pop_back();
+    }
+    out.push_back(c);
+  }
+  while (!out.empty() && out.back() == ' ') out.pop_back();
+  return out;
+}
+
 std::string format_awl_source(const std::string &input) {
   std::vector<std::string> lines;
   std::string cur;
@@ -127,12 +198,13 @@ std::string format_awl_source(const std::string &input) {
 
     bool was_in_comment = in_block_comment;
     BraceScan bs = scan_line_structure(trimmed, in_block_comment);
+    std::string normalized = normalize_inline_spacing(trimmed, was_in_comment);
     int line_indent = std::max(0, indent - bs.leading_closes);
     if (!was_in_comment && bs.starts_with_contract) {
       line_indent += 1;
     }
     for (int k = 0; k < line_indent; ++k) out << "  ";
-    out << trimmed << "\n";
+    out << normalized << "\n";
     indent = std::max(0, indent + bs.net_delta);
   }
   return out.str();

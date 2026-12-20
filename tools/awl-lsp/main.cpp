@@ -329,6 +329,12 @@ AnalyzedDoc analyze_document(const std::string &uri, const std::string &text) {
     } else if (d.kind == awl::DeclKind::Enum) {
       sym.kind = 10;
       sym.detail = "enum " + sym.name;
+    } else if (d.kind == awl::DeclKind::Protocol) {
+      sym.kind = 11;
+      sym.detail = "protocol " + sym.name;
+    } else if (d.kind == awl::DeclKind::TypeAlias) {
+      sym.kind = 26;
+      sym.detail = "typealias " + sym.name;
     } else {
       continue;
     }
@@ -363,6 +369,30 @@ AnalyzedDoc analyze_document(const std::string &uri, const std::string &text) {
   djs << "]";
   doc.diagnostics_json = djs.str();
   return doc;
+}
+
+std::string word_at_position(const std::string &text, uint32_t target_line,
+                             uint32_t target_col) {
+  uint32_t line = 0;
+  size_t line_start = 0;
+  for (size_t i = 0; i < text.size() && line < target_line; ++i) {
+    if (text[i] == '\n') {
+      ++line;
+      line_start = i + 1;
+    }
+  }
+  if (line != target_line) return "";
+  size_t line_end = text.find('\n', line_start);
+  if (line_end == std::string::npos) line_end = text.size();
+  size_t pos = line_start + std::min<size_t>(target_col, line_end - line_start);
+  auto is_id = [](char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+  };
+  size_t b = pos;
+  while (b > line_start && is_id(text[b - 1])) --b;
+  size_t e = pos;
+  while (e < line_end && is_id(text[e])) ++e;
+  return text.substr(b, e - b);
 }
 
 std::string id_to_json(const Json *id) {
@@ -407,7 +437,9 @@ int main(int argc, char **argv) {
       std::string resp =
           "{\"jsonrpc\":\"2.0\",\"id\":" + id_to_json(id_j) +
           ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,"
-          "\"documentSymbolProvider\":true,\"hoverProvider\":true},"
+          "\"documentSymbolProvider\":true,\"hoverProvider\":true,"
+          "\"definitionProvider\":true,"
+          "\"completionProvider\":{\"triggerCharacters\":[\".\"]}},"
           "\"serverInfo\":{\"name\":\"awl-lsp\",\"version\":\"0.1.0-alpha\"}}}";
       send_lsp_message(resp);
     } else if (method == "initialized") {
@@ -496,6 +528,84 @@ int main(int argc, char **argv) {
             ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```awl\\n" +
             json_esc(hover_text) + "\\n```\"}}}");
       }
+    } else if (method == "textDocument/definition" && params_j) {
+      std::string uri_s;
+      uint32_t line = 0, ch = 0;
+      if (const Json *td = params_j->get("textDocument")) {
+        if (const Json *u = td->get("uri")) uri_s = u->sval;
+      }
+      if (const Json *pos = params_j->get("position")) {
+        if (const Json *l = pos->get("line")) line = static_cast<uint32_t>(l->ival);
+        if (const Json *c = pos->get("character")) ch = static_cast<uint32_t>(c->ival);
+      }
+      auto it = docs.find(uri_s);
+      const DocSymbolInfo *found = nullptr;
+      if (it != docs.end()) {
+        std::string w = word_at_position(it->second.text, line, ch);
+        if (!w.empty()) {
+          for (const auto &s : it->second.symbols) {
+            if (s.name == w) {
+              found = &s;
+              break;
+            }
+          }
+        }
+      }
+      if (!found) {
+        send_lsp_message("{\"jsonrpc\":\"2.0\",\"id\":" + id_to_json(id_j) +
+                         ",\"result\":null}");
+      } else {
+        std::ostringstream loc;
+        loc << "{\"uri\":\"" << json_esc(uri_s)
+            << "\",\"range\":{\"start\":{\"line\":" << found->line
+            << ",\"character\":" << found->col
+            << "},\"end\":{\"line\":" << found->line
+            << ",\"character\":" << (found->col + found->name.size()) << "}}}";
+        send_lsp_message("{\"jsonrpc\":\"2.0\",\"id\":" + id_to_json(id_j) +
+                         ",\"result\":" + loc.str() + "}");
+      }
+    } else if (method == "textDocument/completion" && params_j) {
+      std::string uri_s;
+      uint32_t line = 0, ch = 0;
+      if (const Json *td = params_j->get("textDocument")) {
+        if (const Json *u = td->get("uri")) uri_s = u->sval;
+      }
+      if (const Json *pos = params_j->get("position")) {
+        if (const Json *l = pos->get("line")) line = static_cast<uint32_t>(l->ival);
+        if (const Json *c = pos->get("character")) ch = static_cast<uint32_t>(c->ival);
+      }
+      std::string prefix;
+      auto it = docs.find(uri_s);
+      if (it != docs.end()) {
+        prefix = word_at_position(it->second.text, line, ch);
+      }
+      std::ostringstream items;
+      items << "[";
+      bool first = true;
+      auto emit_item = [&](const std::string &label, int kind, const std::string &detail) {
+        if (!prefix.empty() && label.rfind(prefix, 0) != 0) return;
+        if (!first) items << ",";
+        first = false;
+        items << "{\"label\":\"" << json_esc(label) << "\",\"kind\":" << kind
+              << ",\"detail\":\"" << json_esc(detail) << "\"}";
+      };
+      if (it != docs.end()) {
+        for (const auto &s : it->second.symbols) {
+          int ck = (s.kind == 12) ? 3 : (s.kind == 5) ? 7 : (s.kind == 23) ? 22 : 13;
+          emit_item(s.name, ck, s.detail);
+        }
+      }
+      static const char *const kBuiltins[] = {
+          "Int64", "UInt64", "Int32", "Float64", "Bool", "String", "Void",
+          "TaskGroup", "taskRun", "func", "struct", "class", "enum", "protocol",
+          "extension", "guard", "verified", "requires", "ensures", "async",
+          "await", "weak", "override", "final", "private", "public"};
+      for (const char *kw : kBuiltins) {
+        emit_item(kw, 14, "Awl builtin/keyword");
+      }
+      items << "]";
+      send_lsp_message("{\"jsonrpc\":\"2.0\",\"id\":" + id_to_json(id_j) +
+                       ",\"result\":{\"isIncomplete\":false,\"items\":" + items.str() + "}}");
     } else if (method == "shutdown") {
       shutdown_requested = true;
       send_lsp_message("{\"jsonrpc\":\"2.0\",\"id\":" + id_to_json(id_j) +

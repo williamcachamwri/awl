@@ -103,7 +103,7 @@ send({
     "method": "textDocument/didChange",
     "params": {
         "textDocument": {"uri": uri, "version": 2},
-        "contentChanges": [{"text": "func add(a: Int64) -> Int64 {\n  return a + 1\n}\n"}]
+        "contentChanges": [{"text": "func add(a: Int64) -> Int64 {\n  return a + 1\n}\nfunc caller() -> Int64 {\n  return add(a: 5)\n}\n"}]
     }
 })
 diag2 = recv()
@@ -115,7 +115,7 @@ send({"jsonrpc": "2.0", "id": 2, "method": "textDocument/documentSymbol",
       "params": {"textDocument": {"uri": uri}}})
 syms = recv()
 assert syms["id"] == 2
-assert len(syms["result"]) == 1 and syms["result"][0]["name"] == "add"
+assert len(syms["result"]) == 2 and syms["result"][0]["name"] == "add"
 
 # Hover
 send({"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover",
@@ -124,13 +124,28 @@ hov = recv()
 assert hov["id"] == 3
 assert "func add" in hov["result"]["contents"]["value"]
 
+# Go-to-definition (`add` referenced on line 4 col 10 -> jumps to line 0)
+send({"jsonrpc": "2.0", "id": 5, "method": "textDocument/definition",
+      "params": {"textDocument": {"uri": uri}, "position": {"line": 4, "character": 10}}})
+defn = recv()
+assert defn["id"] == 5
+assert defn["result"]["range"]["start"]["line"] == 0
+
+# Completion (`ad` -> suggests `add`)
+send({"jsonrpc": "2.0", "id": 6, "method": "textDocument/completion",
+      "params": {"textDocument": {"uri": uri}, "position": {"line": 4, "character": 11}}})
+comp = recv()
+assert comp["id"] == 6
+labels = [it["label"] for it in comp["result"]["items"]]
+assert "add" in labels
+
 send({"jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": None})
 sh = recv()
 assert sh["id"] == 4
 send({"jsonrpc": "2.0", "method": "exit", "params": None})
 rc = proc.wait(timeout=5)
 assert rc == 0, f"awl-lsp exited with {rc}"
-print("PASS awl-lsp live stdio JSON-RPC session (diagnostics, documentSymbol, hover, shutdown)")
+print("PASS awl-lsp live stdio JSON-RPC session (diagnostics, symbols, hover, definition, completion)")
 PY
 
 # 4. awl CLI lifecycle: doctor, init, check, verify, build, run, bundle (.app + plutil + codesign), clean
@@ -146,6 +161,36 @@ PY
   "$AWL" clean
   [ ! -d build ]
 )
+# Manifest-driven multi-file hardened build via awl.toml
+mkdir -p "$TMP/manifest_proj/src"
+cat > "$TMP/manifest_proj/awl.toml" << 'EOF'
+[package]
+name = "manifest_demo"
+sources = ["src/helper.awl", "src/main.awl"]
+opt_level = 2
+harden = true
+EOF
+cat > "$TMP/manifest_proj/src/helper.awl" << 'EOF'
+func secret_greeting() -> String {
+  return "MANIFEST_SECRET_999"
+}
+EOF
+cat > "$TMP/manifest_proj/src/main.awl" << 'EOF'
+func main() -> Int32 {
+  printStr(secret_greeting())
+  return 0
+}
+EOF
+(
+  cd "$TMP/manifest_proj"
+  "$AWL" build
+  [ -x build/manifest_demo ]
+  "$AWL" run | grep -q "MANIFEST_SECRET_999"
+  if strings build/manifest_demo | grep -q "MANIFEST_SECRET_999"; then
+    echo "ERROR: manifest harden=true failed to encrypt string" >&2; exit 1
+  fi
+)
+echo "PASS awl.toml multi-file hardened manifest build and run"
 "$AWL" bundle "$REPO_ROOT/examples/appkit-window/main.awl" \
   --name AwlWindowDemo --id org.awl-lang.WindowDemo -o "$TMP/AwlWindowDemo.app"
 plutil -lint "$TMP/AwlWindowDemo.app/Contents/Info.plist" >/dev/null
