@@ -1,0 +1,28 @@
+func countPrimes(limit: Int) -> Int {
+  var count: Int = 0
+  var n: Int = 2
+  while n <= limit {
+    var isPrime: Bool = true
+    var d: Int = 2
+    while d * d <= n {
+      if n % d == 0 {
+        isPrime = false
+        break
+      }
+      d += 1
+    }
+    if isPrime {
+      count += 1
+    }
+    n += 1
+  }
+  return count
+}
+
+func main() -> Int32 {
+  let result = countPrimes(limit: 200000)
+  if result != 17984 {
+    return 1
+  }
+  return 0
+}

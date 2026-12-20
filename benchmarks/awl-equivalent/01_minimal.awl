@@ -1,0 +1,12 @@
+func main() -> Int32 {
+  var acc: Int = 0
+  var i: Int = 1
+  while i <= 100 {
+    acc = acc &+ i
+    i += 1
+  }
+  if acc != 5050 {
+    return 1
+  }
+  return 0
+}

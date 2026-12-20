@@ -1,0 +1,28 @@
+extern func awl_objc_autorelease_push() -> RawPointer;
+extern func awl_objc_autorelease_pop(pool: RawPointer);
+extern func awl_objc_nsstring_utf8(utf8: RawPointer) -> RawPointer;
+extern func awl_objc_nsstring_length(nsstr: RawPointer) -> Int64;
+extern func awl_objc_release(obj: RawPointer);
+
+struct Rect {
+  var x: Float64
+  var y: Float64
+  var w: Float64
+  var h: Float64
+}
+
+func main() -> Int32 {
+  let rect = Rect(x: 0.0, y: 0.0, w: 640.0, h: 480.0)
+  var len: Int64 = 0
+  unsafe {
+    let pool = awl_objc_autorelease_push()
+    let s = awl_objc_nsstring_utf8(utf8: cstr("Awl Swift Baseline"))
+    len = awl_objc_nsstring_length(nsstr: s)
+    awl_objc_release(obj: s)
+    awl_objc_autorelease_pop(pool: pool)
+  }
+  if rect.w != 640.0 || len != 18 {
+    return 1
+  }
+  return 0
+}
