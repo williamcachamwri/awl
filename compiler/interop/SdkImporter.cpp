@@ -2,6 +2,7 @@
 
 #include <clang-c/Index.h>
 
+#include <filesystem>
 #include <unordered_map>
 
 namespace awl {
@@ -180,6 +181,33 @@ SdkImportResult import_apple_sdk_header(const std::string &sdk_path,
   clang_disposeIndex(index);
   res.ok = true;
   return res;
+}
+
+bool apple_framework_exists_in_sdk(const std::string &sdk_path,
+                                   const std::string &framework_name) {
+  if (sdk_path.empty() || framework_name.empty()) return false;
+  for (char c : framework_name) {
+    bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '_';
+    if (!ok) return false;
+  }
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::path fw_dir = fs::path(sdk_path) / "System" / "Library" / "Frameworks" /
+                    (framework_name + ".framework");
+  return fs::is_directory(fw_dir, ec);
+}
+
+SdkImportResult import_apple_framework(const std::string &sdk_path,
+                                       const std::string &framework_name,
+                                       const std::string &target_triple) {
+  if (!apple_framework_exists_in_sdk(sdk_path, framework_name)) {
+    SdkImportResult r;
+    r.error = "Apple framework '" + framework_name + "' not found in SDK '" + sdk_path + "'";
+    return r;
+  }
+  std::string code = "#import <" + framework_name + "/" + framework_name + ".h>\n";
+  return import_apple_sdk_header(sdk_path, code, target_triple);
 }
 
 }  // namespace awl

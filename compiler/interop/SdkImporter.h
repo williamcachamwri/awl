@@ -38,4 +38,13 @@ SdkImportResult import_apple_sdk_header(const std::string &sdk_path,
                                         const std::string &header_import_code,
                                         const std::string &target_triple = "arm64-apple-macosx15.0.0");
 
+// Verifies that an Apple framework exists inside sdk_path without inventing APIs.
+bool apple_framework_exists_in_sdk(const std::string &sdk_path,
+                                   const std::string &framework_name);
+
+// Imports an Apple framework umbrella header (<Name>/<Name>.h) via libclang.
+SdkImportResult import_apple_framework(const std::string &sdk_path,
+                                       const std::string &framework_name,
+                                       const std::string &target_triple = "arm64-apple-macosx15.0.0");
+
 }  // namespace awl

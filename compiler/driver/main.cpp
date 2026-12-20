@@ -22,6 +22,7 @@
 #include "Optimizer.h"
 #include "OwnershipChecker.h"
 #include "Parser.h"
+#include "SdkImporter.h"
 #include "Sema.h"
 #include "SourceManager.h"
 #include "TypeSystem.h"
@@ -48,12 +49,14 @@ struct CliOptions {
   std::string sdk_path;
   std::string runtime_lib;
   std::string incremental_cache_dir;
+  std::string inspect_sdk_framework;
   std::string target_triple = "arm64-apple-macosx15.0.0";
   std::vector<std::string> frameworks;
   std::vector<std::string> extra_objects;
   int opt_level = 0;
   unsigned jobs = 0;  // 0 = auto
   bool emit_debug_info = false;
+  bool verify_sdk_imports = false;
   bool link_objc = false;
   OutputMode mode = OutputMode::Executable;
   bool show_version = false;
@@ -78,6 +81,8 @@ void print_usage(std::ostream &os) {
      << "  --verify-only              Run formal verification checks and report obligations\n"
      << "  --target <triple>          LLVM target triple (default: arm64-apple-macosx15.0.0)\n"
      << "  --sdk <path>               Apple SDK sysroot path\n"
+     << "  --inspect-sdk <Framework>  Parse Apple SDK framework via libclang and print summary\n"
+     << "  --verify-sdk-imports       Parse all imported Apple frameworks with libclang\n"
      << "  --runtime-lib <path>       Path to libawl_runtime.a\n"
      << "  --objc                     Link Awl Objective-C runtime bridge and Foundation\n"
      << "  -framework <Name>          Link Apple framework\n"
@@ -124,6 +129,10 @@ bool parse_args(int argc, char **argv, CliOptions &opts) {
       opts.incremental_cache_dir = argv[++i];
     } else if (a == "--sdk" && i + 1 < argc) {
       opts.sdk_path = argv[++i];
+    } else if (a == "--inspect-sdk" && i + 1 < argc) {
+      opts.inspect_sdk_framework = argv[++i];
+    } else if (a == "--verify-sdk-imports") {
+      opts.verify_sdk_imports = true;
     } else if (a == "--target" && i + 1 < argc) {
       opts.target_triple = argv[++i];
     } else if (a == "--runtime-lib" && i + 1 < argc) {
@@ -467,6 +476,39 @@ bool compile_buffer_to_object(const std::string &display_name,
   return true;
 }
 
+bool process_ast_imports(const awl::ModuleAst &ast,
+                         const awl::StringInterner &interner,
+                         CliOptions &opts,
+                         awl::DiagnosticEngine &diags) {
+  std::string sdk = opts.sdk_path.empty() ? discover_sdk(opts.target_triple)
+                                          : opts.sdk_path;
+  for (awl::DeclId did : ast.top_level) {
+    const awl::Decl &d = ast.decls[did];
+    if (d.kind != awl::DeclKind::Import || d.module_path.empty()) continue;
+    std::string fw(interner.str(d.module_path[0]));
+    if (!awl::apple_framework_exists_in_sdk(sdk, fw)) {
+      diags.error("F0001", d.span,
+                  "Apple framework '" + fw + "' not found in active SDK '" + sdk + "'");
+      return false;
+    }
+    opts.link_objc = true;
+    if (std::find(opts.frameworks.begin(), opts.frameworks.end(), fw) ==
+        opts.frameworks.end()) {
+      opts.frameworks.push_back(fw);
+    }
+    if (opts.verify_sdk_imports) {
+      awl::SdkImportResult r =
+          awl::import_apple_framework(sdk, fw, opts.target_triple);
+      if (!r.ok) {
+        diags.error("F0002", d.span,
+                    "failed importing Apple framework '" + fw + "': " + r.error);
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 int link_objects(const CliOptions &opts, const char *argv0,
                  const std::vector<std::string> &objects,
                  const std::string &out_exe) {
@@ -483,6 +525,10 @@ int link_objects(const CliOptions &opts, const char *argv0,
   for (const auto &obj : objects) link_cmd.push_back(obj);
   for (const auto &xo : opts.extra_objects) link_cmd.push_back(xo);
   if (!rt.empty()) link_cmd.push_back(rt);
+  std::vector<std::string> fws;
+  auto add_fw = [&](const std::string &fw) {
+    if (std::find(fws.begin(), fws.end(), fw) == fws.end()) fws.push_back(fw);
+  };
   if (opts.link_objc) {
 #ifdef AWL_DEFAULT_OBJC_RUNTIME_LIB
     std::error_code ec_o;
@@ -491,14 +537,13 @@ int link_objects(const CliOptions &opts, const char *argv0,
     }
 #endif
     link_cmd.push_back("-lobjc");
-    link_cmd.push_back("-framework");
-    link_cmd.push_back("Foundation");
+    add_fw("Foundation");
     if (sdk_name_for_triple(opts.target_triple) == "macosx") {
-      link_cmd.push_back("-framework");
-      link_cmd.push_back("AppKit");
+      add_fw("AppKit");
     }
   }
-  for (const auto &fw : opts.frameworks) {
+  for (const auto &fw : opts.frameworks) add_fw(fw);
+  for (const auto &fw : fws) {
     link_cmd.push_back("-framework");
     link_cmd.push_back(fw);
   }
@@ -507,7 +552,7 @@ int link_objects(const CliOptions &opts, const char *argv0,
   return run_subprocess(link_cmd);
 }
 
-int run_multifile_build(const CliOptions &opts, const char *argv0) {
+int run_multifile_build(CliOptions opts, const char *argv0) {
   namespace fs = std::filesystem;
   const size_t n = opts.input_paths.size();
 
@@ -544,6 +589,10 @@ int run_multifile_build(const CliOptions &opts, const char *argv0) {
     awl::Parser parser(sm, *fid, std::move(lr), interner, diags);
     awl::ModuleAst ast = parser.parse_module();
     if (diags.has_errors()) {
+      diags.print_all(sm, std::cerr);
+      return 1;
+    }
+    if (!process_ast_imports(ast, interner, opts, diags)) {
       diags.print_all(sm, std::cerr);
       return 1;
     }
@@ -728,6 +777,28 @@ int main(int argc, char **argv) {
               << opts.target_triple << ")\n";
     return 0;
   }
+  if (!opts.inspect_sdk_framework.empty()) {
+    std::string sdk = opts.sdk_path.empty() ? discover_sdk(opts.target_triple)
+                                            : opts.sdk_path;
+    awl::SdkImportResult r = awl::import_apple_framework(
+        sdk, opts.inspect_sdk_framework, opts.target_triple);
+    if (!r.ok) {
+      std::cerr << "awlc: --inspect-sdk failed: " << r.error << "\n";
+      return 1;
+    }
+    std::cout << "framework: " << opts.inspect_sdk_framework << "\n"
+              << "sdk: " << sdk << "\n"
+              << "objc_classes: " << r.objc_classes.size() << "\n"
+              << "c_functions: " << r.c_functions.size() << "\n";
+    for (size_t i = 0; i < r.objc_classes.size() && i < 8; ++i) {
+      std::cout << "  class " << r.objc_classes[i].name;
+      if (!r.objc_classes[i].superclass.empty()) {
+        std::cout << " : " << r.objc_classes[i].superclass;
+      }
+      std::cout << " (" << r.objc_classes[i].methods.size() << " members)\n";
+    }
+    return 0;
+  }
   if (opts.input_paths.empty()) {
     std::cerr << "awlc: no input file\n";
     print_usage(std::cerr);
@@ -760,6 +831,10 @@ int main(int argc, char **argv) {
   awl::Parser parser(sm, *fid, std::move(lex), interner, diags);
   awl::ModuleAst ast = parser.parse_module();
   if (diags.has_errors()) {
+    diags.print_all(sm, std::cerr);
+    return 1;
+  }
+  if (!process_ast_imports(ast, interner, opts, diags)) {
     diags.print_all(sm, std::cerr);
     return 1;
   }

@@ -1,4 +1,7 @@
 // Reference native macOS AppKit + Foundation application compiled by awlc.
+import Foundation
+import AppKit
+
 extern func awl_objc_autorelease_push() -> RawPointer;
 extern func awl_objc_autorelease_pop(pool: RawPointer);
 extern func awl_objc_nsstring_utf8(utf8: RawPointer) -> RawPointer;

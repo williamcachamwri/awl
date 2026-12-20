@@ -73,6 +73,25 @@ int64_t awl_objc_msg1_i64_ret_i64(void *obj, void *sel, int64_t arg0) {
   return fn(reinterpret_cast<id>(obj), reinterpret_cast<SEL>(sel), arg0);
 }
 
+float awl_objc_msg0_f32(void *obj, void *sel) {
+  if (!obj || !sel) return 0.0f;
+  auto fn = reinterpret_cast<float (*)(id, SEL)>(objc_msgSend);
+  return fn(reinterpret_cast<id>(obj), reinterpret_cast<SEL>(sel));
+}
+
+void awl_objc_msg1_f32_void(void *obj, void *sel, float arg0) {
+  if (!obj || !sel) return;
+  auto fn = reinterpret_cast<void (*)(id, SEL, float)>(objc_msgSend);
+  fn(reinterpret_cast<id>(obj), reinterpret_cast<SEL>(sel), arg0);
+}
+
+void *awl_objc_msg2_i64_i64_ret_ptr(void *obj, void *sel, int64_t arg0, int64_t arg1) {
+  if (!obj || !sel) return nullptr;
+  auto fn = reinterpret_cast<id (*)(id, SEL, int64_t, int64_t)>(objc_msgSend);
+  return reinterpret_cast<void *>(
+      fn(reinterpret_cast<id>(obj), reinterpret_cast<SEL>(sel), arg0, arg1));
+}
+
 void *awl_objc_allocate_class_pair(const char *name, const char *super_name) {
   if (!name || !super_name) return nullptr;
   Class super_cls = objc_getClass(super_name);

@@ -22,6 +22,9 @@ void *awl_objc_msg1_ptr(void *obj, void *sel, void *arg0);
 void *awl_objc_msg1_i64(void *obj, void *sel, int64_t arg0);
 int64_t awl_objc_msg0_i64(void *obj, void *sel);
 int64_t awl_objc_msg1_i64_ret_i64(void *obj, void *sel, int64_t arg0);
+float awl_objc_msg0_f32(void *obj, void *sel);
+void awl_objc_msg1_f32_void(void *obj, void *sel, float arg0);
+void *awl_objc_msg2_i64_i64_ret_ptr(void *obj, void *sel, int64_t arg0, int64_t arg1);
 
 // Dynamic class registration using public objc_allocateClassPair /
 // class_addMethod / objc_registerClassPair (satisfies libobjc CFI).

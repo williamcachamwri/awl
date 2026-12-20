@@ -25,8 +25,8 @@ clang++ -std=c++20 -fno-objc-arc -arch arm64 -isysroot "$SDK" -I"$REPO_ROOT/runt
   -o "$TMP/objc_abi_test"
 "$TMP/objc_abi_test"
 
-# 3. Real native AppKit macOS executable compiled from .awl
-"$AWLC" -O2 --objc -framework AppKit "$REPO_ROOT/examples/appkit-window/main.awl" -o "$TMP/appkit_window"
+# 3. Real native AppKit macOS executable compiled from .awl (auto-links via `import AppKit`)
+"$AWLC" -O2 "$REPO_ROOT/examples/appkit-window/main.awl" -o "$TMP/appkit_window"
 otool -L "$TMP/appkit_window" | grep -q "AppKit.framework"
 otool -L "$TMP/appkit_window" | grep -q "libobjc.A.dylib"
 if otool -L "$TMP/appkit_window" | grep -qi "swift"; then
@@ -184,3 +184,17 @@ STDLIB_SRCS=("$REPO_ROOT/stdlib/Core.awl" "$REPO_ROOT/stdlib/Text.awl" "$REPO_RO
 "$AWLC" -O2 --runtime-lib "$RT" "${STDLIB_SRCS[@]}" "$REPO_ROOT/tests/abi/stdlib_e2e.awl" -o "$TMP/stdlib_O2"
 "$TMP/stdlib_O2"
 echo "PASS Awl stdlib Core/Text/Collections multi-file tests (-O0 and -O2)"
+
+# 15. Live libclang Apple SDK framework inspection + bogus import F0001 rejection
+"$AWLC" --inspect-sdk Metal | grep -q "framework: Metal"
+"$AWLC" --inspect-sdk Metal | grep -q "objc_classes:"
+cat > "$TMP/bad_import.awl" << 'EOF'
+import NonExistentAppleFramework
+func main() -> Int32 { return 0 }
+EOF
+if "$AWLC" --typecheck "$TMP/bad_import.awl" >"$TMP/bad_imp.log" 2>&1; then
+  echo "ERROR: awlc accepted nonexistent Apple framework import" >&2
+  exit 1
+fi
+grep -q "F0001" "$TMP/bad_imp.log"
+echo "PASS live Apple SDK libclang inspection (--inspect-sdk Metal) and F0001 rejection"
