@@ -46,6 +46,12 @@ void awl_retain(void *obj);
 void awl_release(void *obj);
 int64_t awl_retain_count(const void *obj);
 
+// Thread-safe zeroing weak reference side-table operations.
+// `slot` is the address of a `void *` storage location holding a weak ref.
+void awl_weak_assign(void **slot, void *obj);
+void *awl_weak_load_strong(void **slot);
+void awl_weak_destroy(void **slot);
+
 // Runtime diagnostics counters (for ARC benchmark verification)
 uint64_t awl_debug_retain_ops(void);
 uint64_t awl_debug_release_ops(void);

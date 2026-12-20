@@ -251,6 +251,12 @@ class LlvmEmitter {
         "awl_retain", llvm::FunctionType::get(void_ty, {ptr_ty}, false));
     release_fn_ = mod_.getOrInsertFunction(
         "awl_release", llvm::FunctionType::get(void_ty, {ptr_ty}, false));
+    weak_assign_fn_ = mod_.getOrInsertFunction(
+        "awl_weak_assign", llvm::FunctionType::get(void_ty, {ptr_ty, ptr_ty}, false));
+    weak_load_fn_ = mod_.getOrInsertFunction(
+        "awl_weak_load_strong", llvm::FunctionType::get(ptr_ty, {ptr_ty}, false));
+    weak_destroy_fn_ = mod_.getOrInsertFunction(
+        "awl_weak_destroy", llvm::FunctionType::get(void_ty, {ptr_ty}, false));
   }
 
   void build_struct_types() {
@@ -1070,6 +1076,16 @@ class LlvmEmitter {
           case IrOp::Release:
             builder_.CreateCall(release_fn_, {vals[inst.operands[0]]});
             break;
+          case IrOp::WeakStore:
+            builder_.CreateCall(weak_assign_fn_,
+                                {vals[inst.operands[0]], vals[inst.operands[1]]});
+            break;
+          case IrOp::WeakLoad:
+            res = builder_.CreateCall(weak_load_fn_, {vals[inst.operands[0]]});
+            break;
+          case IrOp::WeakDestroy:
+            builder_.CreateCall(weak_destroy_fn_, {vals[inst.operands[0]]});
+            break;
           case IrOp::ContractReq:
           case IrOp::ContractEns:
           case IrOp::AssumeAxiom:
@@ -1173,6 +1189,9 @@ class LlvmEmitter {
   llvm::FunctionCallee alloc_object_;
   llvm::FunctionCallee retain_fn_;
   llvm::FunctionCallee release_fn_;
+  llvm::FunctionCallee weak_assign_fn_;
+  llvm::FunctionCallee weak_load_fn_;
+  llvm::FunctionCallee weak_destroy_fn_;
   std::unordered_map<TypeId, llvm::StructType *> struct_tys_;
   std::unordered_map<TypeId, llvm::StructType *> class_tys_;
   std::unordered_map<TypeId, llvm::StructType *> enum_tys_;

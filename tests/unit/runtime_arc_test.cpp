@@ -72,4 +72,38 @@ AWL_TEST(runtime_arc_multithreaded_retain_release_tsan_safe) {
   AWL_CHECK_EQ(awl_debug_live_objects(), live_before);
 }
 
+AWL_TEST(runtime_weak_zeroing_and_multithreaded_race_safety) {
+  uint64_t live_before = awl_debug_live_objects();
+  for (int round = 0; round < 64; ++round) {
+    TestNode *obj = static_cast<TestNode *>(awl_alloc_object(&kTestNodeDesc));
+    obj->value = round;
+    void *weak_slot1 = nullptr;
+    void *weak_slot2 = nullptr;
+    awl_weak_assign(&weak_slot1, obj);
+    awl_weak_assign(&weak_slot2, obj);
+
+    // Concurrent readers try to promote weak_slot1 while releaser drops obj.
+    std::thread reader([&weak_slot1, round]() {
+      for (int i = 0; i < 100; ++i) {
+        void *strong = awl_weak_load_strong(&weak_slot1);
+        if (strong) {
+          TestNode *n = static_cast<TestNode *>(strong);
+          AWL_CHECK_EQ(n->value, round);
+          awl_release(strong);
+        }
+      }
+    });
+    std::thread releaser([obj]() { awl_release(obj); });
+    reader.join();
+    releaser.join();
+
+    // After last strong release, both weak slots must be zeroed to nullptr!
+    AWL_CHECK(awl_weak_load_strong(&weak_slot1) == nullptr);
+    AWL_CHECK(awl_weak_load_strong(&weak_slot2) == nullptr);
+    awl_weak_destroy(&weak_slot1);
+    awl_weak_destroy(&weak_slot2);
+  }
+  AWL_CHECK_EQ(awl_debug_live_objects(), live_before);
+}
+
 int main() { return awl::test::run_all_tests(); }

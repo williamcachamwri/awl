@@ -198,3 +198,10 @@ if "$AWLC" --typecheck "$TMP/bad_import.awl" >"$TMP/bad_imp.log" 2>&1; then
 fi
 grep -q "F0001" "$TMP/bad_imp.log"
 echo "PASS live Apple SDK libclang inspection (--inspect-sdk Metal) and F0001 rejection"
+
+# 16. Zeroing weak references (cycle breaking) and private access control (-O0 and -O2)
+"$AWLC" -O0 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/weak_access_e2e.awl" -o "$TMP/weak_O0"
+"$TMP/weak_O0"
+"$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/weak_access_e2e.awl" -o "$TMP/weak_O2"
+"$TMP/weak_O2"
+echo "PASS zeroing weak reference cycle-breaking and private access control (-O0 and -O2)"

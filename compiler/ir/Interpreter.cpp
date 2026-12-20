@@ -584,6 +584,21 @@ class IrInterpreter {
               set_trap(TrapKind::AssertFailed, "assertion failed");
             }
             break;
+          case IrOp::WeakLoad: {
+            Val *p = resolve_addr(stack, vals[inst.operands[0]]);
+            r = p ? *p : Val{};
+            break;
+          }
+          case IrOp::WeakStore: {
+            Val *p = resolve_addr(stack, vals[inst.operands[0]]);
+            if (p) *p = vals[inst.operands[1]];
+            break;
+          }
+          case IrOp::WeakDestroy: {
+            Val *p = resolve_addr(stack, vals[inst.operands[0]]);
+            if (p) *p = Val{};
+            break;
+          }
           case IrOp::ContractReq:
           case IrOp::ContractEns:
           case IrOp::AssertMainActor:

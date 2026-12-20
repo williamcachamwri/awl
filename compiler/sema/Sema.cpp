@@ -156,8 +156,12 @@ bool Sema::compute_struct_layout(TypeId tid, std::vector<uint8_t> &visit_state,
     if (mem.field_init != kInvalidExpr) {
       check_expr(mem.field_init, ft);
     }
+    if (mem.is_weak) {
+      diags_.error("S0031", mem.span, "'weak' is only permitted on class fields and local variables");
+    }
     fields.push_back(FieldLayout{mem.name, ft, offset, mem.is_mutable,
-                                 mem.is_weak, mem.field_init});
+                                 mem.is_weak, mem.field_init,
+                                 has_flag(mem.flags, DeclFlags::Private)});
     offset += fti.size;
     max_align = std::max(max_align, fa);
     if (fti.is_noncopyable) any_noncopyable = true;
@@ -192,7 +196,18 @@ void Sema::resolve_nominal_layouts() {
         const TypeInfo &fti = types_.info(ft);
         uint32_t fa = std::max<uint32_t>(1, fti.align);
         offset = align_up(offset, fa);
-        fields.push_back(FieldLayout{mem.name, ft, offset, mem.is_mutable, mem.is_weak});
+        if (mem.is_weak) {
+          bool is_opt_class =
+              (fti.kind == TypeKind::Optional &&
+               types_.info(fti.inner).kind == TypeKind::Class);
+          if (!mem.is_mutable || !is_opt_class) {
+            diags_.error("S0031", mem.span,
+                         "'weak' requires a mutable ('var') optional class type (e.g. 'weak var x: MyClass?')");
+          }
+        }
+        fields.push_back(FieldLayout{mem.name, ft, offset, mem.is_mutable,
+                                     mem.is_weak, mem.field_init,
+                                     has_flag(mem.flags, DeclFlags::Private)});
         offset += fti.size;
         max_align = std::max(max_align, fa);
       }
@@ -430,8 +445,12 @@ TypeId Sema::instantiate_generic_struct(DeclId decl_id,
     if (mem.field_init != kInvalidExpr) {
       check_expr(mem.field_init, ft);
     }
+    if (mem.is_weak) {
+      diags_.error("S0031", mem.span, "'weak' is only permitted on class fields and local variables");
+    }
     fields.push_back(FieldLayout{mem.name, ft, offset, mem.is_mutable,
-                                 mem.is_weak, mem.field_init});
+                                 mem.is_weak, mem.field_init,
+                                 has_flag(mem.flags, DeclFlags::Private)});
     offset += fti.size;
     max_align = std::max(max_align, fa);
     if (fti.is_noncopyable) any_noncopyable = true;
@@ -812,6 +831,16 @@ void Sema::check_stmt(StmtId sid, bool &guarantees_return) {
         inferred = declared;
       }
       TypeId final_ty = (declared != kInvalidTypeId) ? declared : inferred;
+      if (s.is_weak && final_ty != types_.error_ty()) {
+        const TypeInfo &fti = types_.info(final_ty);
+        bool is_opt_class =
+            (fti.kind == TypeKind::Optional &&
+             types_.info(fti.inner).kind == TypeKind::Class);
+        if (!s.is_mutable || !is_opt_class) {
+          diags_.error("S0031", s.span,
+                       "'weak' requires a mutable ('var') optional class type (e.g. 'weak var x: MyClass?')");
+        }
+      }
       res_.stmt_var_types[sid] = final_ty;
       define_local(Binding{s.var_name, final_ty, s.is_mutable,
                            OwnershipMod::Default, s.span});
@@ -1463,6 +1492,12 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
       auto fn_it = mit->second.find(callee.ident);
       if (fn_it != mit->second.end()) {
         const FuncSig &sig = res_.func_sigs.at(fn_it->second);
+        if (has_flag(sig.flags, DeclFlags::Private) && current_self_ty_ != base_ty) {
+          diags_.error("S0032", callee.span,
+                       "method '" + types_.format_type(base_ty) + "." +
+                           std::string(interner_.str(callee.ident)) +
+                           "' is private and inaccessible here");
+        }
         ResolvedCall rc;
         rc.kind = CallTargetKind::Method;
         rc.func_decl = sig.decl_id;
@@ -1967,6 +2002,12 @@ TypeId Sema::synth_expr(ExprId eid) {
       bool found = false;
       for (uint32_t i = 0; i < ti.fields.size(); ++i) {
         if (ti.fields[i].name == e.ident) {
+          if (ti.fields[i].is_private && current_self_ty_ != base_ty) {
+            diags_.error("S0032", e.span,
+                         "field '" + types_.format_type(base_ty) + "." +
+                             std::string(interner_.str(e.ident)) +
+                             "' is private and inaccessible here");
+          }
           res_.member_field_idx[eid] = i;
           result = ti.fields[i].type;
           found = true;

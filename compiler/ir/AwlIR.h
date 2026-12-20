@@ -68,6 +68,9 @@ enum class IrOp : uint8_t {
   Drop,
   Retain,
   Release,
+  WeakStore,
+  WeakLoad,
+  WeakDestroy,
 
   StructInit,
   StructExtract,
@@ -119,6 +122,9 @@ inline bool has_side_effects(IrOp op) {
     case IrOp::Drop:
     case IrOp::Retain:
     case IrOp::Release:
+    case IrOp::WeakStore:
+    case IrOp::WeakLoad:
+    case IrOp::WeakDestroy:
     case IrOp::CallDirect:
     case IrOp::CallExtern:
     case IrOp::CallThrowing:

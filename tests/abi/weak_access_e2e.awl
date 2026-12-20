@@ -1,0 +1,85 @@
+extern func awl_debug_live_objects() -> UInt64
+
+class TreeNode {
+  private var secret: Int64
+  var child: TreeNode?
+  weak var parent: TreeNode?
+
+  init(val: Int64) {
+    self.secret = val
+    self.child = nil
+    self.parent = nil
+  }
+
+  private func hiddenBonus() -> Int64 {
+    return self.secret * 2
+  }
+
+  func value() -> Int64 {
+    return self.hiddenBonus()
+  }
+}
+
+func make_child_with_weak_parent() -> TreeNode {
+  let root = TreeNode(val: 21)
+  let leaf = TreeNode(val: 5)
+  root.child = leaf
+  leaf.parent = root  // breaks strong cycle!
+
+  // While root is alive, weak load promotes to strong +1 cleanly.
+  if let p = leaf.parent {
+    if p.value() != 42 {
+      return TreeNode(val: -1)
+    }
+  } else {
+    return TreeNode(val: -2)
+  }
+
+  // Returning leaf drops root at scope exit -> leaf.parent MUST auto-zero to nil!
+  return leaf
+}
+
+func main() -> Int32 {
+  let orphan = make_child_with_weak_parent()
+  if orphan.value() != 10 {
+    return 1
+  }
+  // root was deallocated -> orphan.parent MUST be nil (no UAF/dangling pointer!)
+  if let _ = orphan.parent {
+    return 2
+  }
+
+  // Test local weak var zeroing
+  weak var observer: TreeNode? = nil
+  if true {
+    let temp = TreeNode(val: 9)
+    observer = temp
+    if let alive = observer {
+      if alive.value() != 18 {
+        return 3
+      }
+    } else {
+      return 4
+    }
+  }
+  if let _ = observer {
+    return 5
+  }
+
+  // Drop orphan before checking zero live objects
+  var live: UInt64 = 1
+  if true {
+    let local_node = TreeNode(val: 1)
+    if local_node.value() != 2 {
+      return 6
+    }
+  }
+  unsafe {
+    live = awl_debug_live_objects()
+  }
+  // Only `orphan` is still live right here
+  if live != 1 {
+    return 7
+  }
+  return 0
+}

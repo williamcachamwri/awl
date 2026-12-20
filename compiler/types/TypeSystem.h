@@ -44,6 +44,7 @@ struct FieldLayout {
   bool is_mutable = false;
   bool is_weak = false;
   ExprId default_init = kInvalidExpr;
+  bool is_private = false;
 };
 
 struct EnumVariantInfo {

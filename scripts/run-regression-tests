@@ -101,6 +101,31 @@ verified func add_unchecked(a: Int64, b: Int64) -> Int64 { return a + b }
 EOF
 expect_fail_code "verifier_overflow" "V0001" "$TMP/v_ovf.awl"
 
+# 8b. Weak validation (S0031) and private access control (S0032)
+cat > "$TMP/bad_weak.awl" << 'EOF'
+func f() {
+  weak var x: Int64 = 1
+}
+EOF
+expect_fail_code "weak_non_class" "S0031" "$TMP/bad_weak.awl"
+
+cat > "$TMP/priv_field.awl" << 'EOF'
+class Vault {
+  private var pin: Int64
+  init(p: Int64) { self.pin = p }
+}
+func steal(v: Vault) -> Int64 { return v.pin }
+EOF
+expect_fail_code "private_field_access" "S0032" "$TMP/priv_field.awl"
+
+cat > "$TMP/priv_method.awl" << 'EOF'
+class Vault {
+  private func unlock() -> Int64 { return 1 }
+}
+func steal(v: Vault) -> Int64 { return v.unlock() }
+EOF
+expect_fail_code "private_method_access" "S0032" "$TMP/priv_method.awl"
+
 # 9. Runtime safety: checked signed integer overflow traps cleanly (non-zero exit)
 cat > "$TMP/rt_ovf.awl" << 'EOF'
 @inline(never)

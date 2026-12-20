@@ -57,6 +57,9 @@ const char *op_name(IrOp op) {
     case IrOp::Drop: return "drop";
     case IrOp::Retain: return "retain";
     case IrOp::Release: return "release";
+    case IrOp::WeakStore: return "weak_store";
+    case IrOp::WeakLoad: return "weak_load";
+    case IrOp::WeakDestroy: return "weak_destroy";
     case IrOp::StructInit: return "struct_init";
     case IrOp::StructExtract: return "struct_extract";
     case IrOp::EnumInit: return "enum_init";
@@ -225,11 +228,13 @@ class IrLowerer {
     TypeId type = kInvalidTypeId;
     bool is_inout_param = false;
     bool is_owned_arc = false;
+    bool is_weak = false;
   };
 
   struct ScopeFrame {
     std::unordered_map<SymbolId, LocalSlot> locals;
     std::vector<LocalSlot> owned_arc_slots;
+    std::vector<LocalSlot> weak_slots;
     std::vector<StmtId> defers;
   };
 
@@ -290,6 +295,55 @@ class IrLowerer {
     emit(std::move(r));
   }
 
+  void emit_weak_store(ValueId slot_addr, ValueId val, TypeId ty, SourceSpan sp) {
+    if (slot_addr == kInvalidValue || val == kInvalidValue) return;
+    IrInst ws;
+    ws.op = IrOp::WeakStore;
+    ws.type = ty;
+    ws.operands = {slot_addr, val};
+    ws.span = sp;
+    emit(std::move(ws));
+  }
+
+  ValueId emit_weak_load(ValueId slot_addr, TypeId ty, SourceSpan sp) {
+    ValueId r = fn_->new_value(ty);
+    IrInst wl;
+    wl.op = IrOp::WeakLoad;
+    wl.result = r;
+    wl.type = ty;
+    wl.operands = {slot_addr};
+    wl.span = sp;
+    emit(std::move(wl));
+    return r;
+  }
+
+  void emit_weak_destroy(ValueId slot_addr, TypeId ty, SourceSpan sp) {
+    if (slot_addr == kInvalidValue) return;
+    IrInst wd;
+    wd.op = IrOp::WeakDestroy;
+    wd.type = ty;
+    wd.operands = {slot_addr};
+    wd.span = sp;
+    emit(std::move(wd));
+  }
+
+  bool is_weak_lvalue(ExprId eid) const {
+    if (eid == kInvalidExpr) return false;
+    const Expr &e = mod_.exprs[eid];
+    if (e.kind == ExprKind::Ident) {
+      const LocalSlot *slot = lookup_local(e.ident);
+      return slot && slot->is_weak;
+    }
+    if (e.kind == ExprKind::Member) {
+      auto fit = (*cur_member_field_idx_).find(eid);
+      if (fit == (*cur_member_field_idx_).end()) return false;
+      TypeId base_ty = (*cur_expr_types_)[e.lhs];
+      if (types_.info(base_ty).kind != TypeKind::Class) return false;
+      return types_.info(base_ty).fields[fit->second].is_weak;
+    }
+    return false;
+  }
+
   ValueId coerce_niche(ValueId v, TypeId from_ty, TypeId to_ty, SourceSpan sp) {
     if (v == kInvalidValue || from_ty == to_ty || to_ty == kInvalidTypeId) {
       return v;
@@ -320,6 +374,10 @@ class IrLowerer {
         lower_stmt(*dit);
       }
       if (cur_terminated()) break;
+      const auto &wslots = scopes_[i - 1].weak_slots;
+      for (auto it = wslots.rbegin(); it != wslots.rend(); ++it) {
+        emit_weak_destroy(it->addr, it->type, sp);
+      }
       const auto &slots = scopes_[i - 1].owned_arc_slots;
       for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
         ValueId cur = fn_->new_value(it->type);
@@ -396,10 +454,10 @@ class IrLowerer {
       emit(std::move(call));
     }
 
-    // Release every strong refcounted field.
+    // Release every strong refcounted field and unregister every weak field.
     for (uint32_t idx = 0; idx < ti.fields.size(); ++idx) {
       const FieldLayout &fl = ti.fields[idx];
-      if (fl.is_weak || !is_arc(fl.type)) continue;
+      if (!fl.is_weak && !is_arc(fl.type)) continue;
       ValueId fp = fn.new_value(fl.type);
       IrInst gep;
       gep.op = IrOp::ClassFieldPtr;
@@ -409,6 +467,11 @@ class IrLowerer {
       gep.operands = {self_v};
       gep.span = sp;
       emit(std::move(gep));
+
+      if (fl.is_weak) {
+        emit_weak_destroy(fp, fl.type, sp);
+        continue;
+      }
 
       ValueId fv = fn.new_value(fl.type);
       IrInst ld;
@@ -695,6 +758,14 @@ class IrLowerer {
       return coerce_niche(v, ety, target_ty, e.span);
     }
 
+    // Weak load already atomically returns a +1 strong retained optional.
+    if (is_weak_lvalue(eid)) {
+      ValueId addr = lower_lvalue_addr(eid);
+      if (addr == kInvalidValue) return emit_const_null(target_ty, e.span);
+      ValueId v = emit_weak_load(addr, ety, e.span);
+      return coerce_niche(v, ety, target_ty, e.span);
+    }
+
     // Ident, Self, or Member: load borrowed pointer and retain +1.
     ValueId v = lower_expr(eid);
     emit_retain(v, ety, e.span);
@@ -778,7 +849,7 @@ class IrLowerer {
     const Expr &ie = mod_.exprs[init];
     if (ie.kind != ExprKind::Ident) return false;
     const LocalSlot *src = lookup_local(ie.ident);
-    if (!src || src->is_inout_param) return false;
+    if (!src || src->is_inout_param || src->is_weak) return false;
     SymbolId root = ie.ident;
     if (root == var) return false;
     if (stmt_has_defer(body)) return false;
@@ -859,7 +930,28 @@ class IrLowerer {
         alloc.span = s.span;
         emit(std::move(alloc));
 
-        bool owned_arc = is_arc(ty);
+        bool is_weak = s.is_weak;
+        bool owned_arc = !is_weak && is_arc(ty);
+        if (is_weak) {
+          ValueId z = emit_const_null(ty, s.span);
+          IrInst st;
+          st.op = IrOp::Store;
+          st.type = ty;
+          st.operands = {slot, z};
+          st.span = s.span;
+          emit(std::move(st));
+          if (s.init_expr != kInvalidExpr) {
+            TypeId init_ty = (*cur_expr_types_)[s.init_expr];
+            ValueId iv = lower_expr(s.init_expr);
+            iv = coerce_niche(iv, init_ty, ty, s.span);
+            emit_weak_store(slot, iv, ty, s.span);
+            flush_stmt_temps(s.span);
+          }
+          LocalSlot ls{slot, ty, false, false, true};
+          scopes_.back().locals[s.var_name] = ls;
+          scopes_.back().weak_slots.push_back(ls);
+          break;
+        }
         if (s.init_expr != kInvalidExpr) {
           ValueId init_v = owned_arc ? lower_owned_expr(s.init_expr, ty)
                                      : lower_expr(s.init_expr);
@@ -1707,6 +1799,17 @@ class IrLowerer {
       }
       case StmtKind::Assign: {
         TypeId ty = (*cur_expr_types_)[s.target];
+        if (s.assign_op == AssignOp::Assign && is_weak_lvalue(s.target)) {
+          TypeId rhs_ty = (*cur_expr_types_)[s.value];
+          ValueId rhs_v = lower_expr(s.value);
+          rhs_v = coerce_niche(rhs_v, rhs_ty, ty, s.span);
+          ValueId addr = lower_lvalue_addr(s.target);
+          if (addr != kInvalidValue && rhs_v != kInvalidValue) {
+            emit_weak_store(addr, rhs_v, ty, s.span);
+          }
+          flush_stmt_temps(s.span);
+          break;
+        }
         if (s.assign_op == AssignOp::Assign && is_arc(ty)) {
           // Evaluate RHS (+1) BEFORE loading/releasing old LHS so `cur = cur.next`
           // and `x = x` never free the object prematurely!
@@ -2138,6 +2241,11 @@ class IrLowerer {
       case ExprKind::Ident: {
         const LocalSlot *slot = lookup_local(e.ident);
         if (!slot) return kInvalidValue;
+        if (slot->is_weak) {
+          ValueId r = emit_weak_load(slot->addr, ty, e.span);
+          stmt_temps_.push_back({r, ty});
+          return r;
+        }
         ValueId r = fn_->new_value(ty);
         IrInst ld;
         ld.op = IrOp::Load;
@@ -2332,6 +2440,11 @@ class IrLowerer {
           gep.span = e.span;
           emit(std::move(gep));
 
+          if (types_.info(base_ty).fields[fit->second].is_weak) {
+            ValueId r = emit_weak_load(fp, ty, e.span);
+            stmt_temps_.push_back({r, ty});
+            return r;
+          }
           ValueId r = fn_->new_value(ty);
           IrInst ld;
           ld.op = IrOp::Load;

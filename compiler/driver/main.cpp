@@ -230,6 +230,9 @@ void emit_func_header_stub(const awl::ModuleAst &m, const awl::SourceManager &sm
   if (awl::has_flag(d.flags, awl::DeclFlags::Deinit)) {
     return;  // Deinit is invoked solely via runtime descriptor in the defining TU.
   }
+  if (awl::has_flag(d.flags, awl::DeclFlags::Private)) {
+    return;  // Private top-level declarations stay local to their defining TU.
+  }
   if (awl::has_flag(d.flags, awl::DeclFlags::Extern) &&
       !awl::has_flag(d.flags, awl::DeclFlags::Public)) {
     return;  // File-local extern FFI declarations stay local to their TU.
