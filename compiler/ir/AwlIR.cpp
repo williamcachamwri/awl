@@ -72,9 +72,8 @@ const char *op_name(IrOp op) {
 class IrLowerer {
  public:
   IrLowerer(const ModuleAst &mod, const SemaResult &sema,
-            const StringInterner &interner, const TypeRegistry &types,
-            DiagnosticEngine &diags)
-      : mod_(mod), sema_(sema), interner_(interner), types_(types), diags_(diags) {}
+            const StringInterner &interner, const TypeRegistry &types)
+      : mod_(mod), sema_(sema), interner_(interner), types_(types) {}
 
   IrModule run() {
     IrModule out;
@@ -787,7 +786,6 @@ class IrLowerer {
   const SemaResult &sema_;
   const StringInterner &interner_;
   const TypeRegistry &types_;
-  DiagnosticEngine &diags_;
   IrFunction *fn_ = nullptr;
   BlockId cur_bb_ = 0;
   std::vector<std::unordered_map<SymbolId, LocalSlot>> scopes_;
@@ -798,8 +796,8 @@ class IrLowerer {
 
 IrModule lower_to_ir(const ModuleAst &mod, const SemaResult &sema,
                      const StringInterner &interner, const TypeRegistry &types,
-                     DiagnosticEngine &diags) {
-  IrLowerer lowerer(mod, sema, interner, types, diags);
+                     DiagnosticEngine & /*diags*/) {
+  IrLowerer lowerer(mod, sema, interner, types);
   return lowerer.run();
 }
 

@@ -1,0 +1,11 @@
+add_executable(awlc
+  main.cpp
+)
+target_compile_definitions(awlc PRIVATE
+  AWL_LLVM_VERSION="${LLVM_PACKAGE_VERSION}"
+  AWL_DEFAULT_RUNTIME_LIB="$<TARGET_FILE:awl_runtime>"
+)
+target_link_libraries(awlc
+  PRIVATE awl_codegen awl_parser awl_compiler_flags
+)
+add_dependencies(awlc awl_runtime)

@@ -1,0 +1,640 @@
+#include "LlvmCodegen.h"
+
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/LegacyPassManager.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/MC/TargetRegistry.h>
+#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/CodeGen.h>
+#include <llvm/Support/FileSystem.h>
+#include <llvm/Support/TargetSelect.h>
+#include <llvm/Support/raw_ostream.h>
+#include <llvm/Target/TargetMachine.h>
+#include <llvm/Target/TargetOptions.h>
+#include <llvm/TargetParser/Triple.h>
+
+#include <mutex>
+#include <unordered_map>
+
+namespace awl {
+
+namespace {
+
+void ensure_llvm_targets_initialized() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    llvm::InitializeNativeTarget();
+    llvm::InitializeNativeTargetAsmPrinter();
+    llvm::InitializeNativeTargetAsmParser();
+  });
+}
+
+class LlvmEmitter {
+ public:
+  LlvmEmitter(llvm::LLVMContext &ctx, llvm::Module &mod,
+              const IrModule &ir, const TypeRegistry &types)
+      : ctx_(ctx), mod_(mod), ir_(ir), types_(types), builder_(ctx) {}
+
+  bool emit_module() {
+    declare_runtime_helpers();
+    build_struct_types();
+    declare_functions();
+    for (const IrFunction &fn : ir_.functions) {
+      if (!fn.is_extern) {
+        if (!emit_function(fn)) return false;
+      }
+    }
+    return true;
+  }
+
+ private:
+  llvm::Type *lower_type(TypeId tid) {
+    const TypeInfo &ti = types_.info(tid);
+    switch (ti.kind) {
+      case TypeKind::Void: return llvm::Type::getVoidTy(ctx_);
+      case TypeKind::Bool: return llvm::Type::getInt1Ty(ctx_);
+      case TypeKind::Int8:
+      case TypeKind::UInt8: return llvm::Type::getInt8Ty(ctx_);
+      case TypeKind::Int16:
+      case TypeKind::UInt16: return llvm::Type::getInt16Ty(ctx_);
+      case TypeKind::Int32:
+      case TypeKind::UInt32: return llvm::Type::getInt32Ty(ctx_);
+      case TypeKind::Int64:
+      case TypeKind::UInt64: return llvm::Type::getInt64Ty(ctx_);
+      case TypeKind::Float32: return llvm::Type::getFloatTy(ctx_);
+      case TypeKind::Float64: return llvm::Type::getDoubleTy(ctx_);
+      case TypeKind::String: return string_ty_;
+      case TypeKind::RawPtr:
+      case TypeKind::ObjCId:
+      case TypeKind::Class: return llvm::PointerType::getUnqual(ctx_);
+      case TypeKind::Enum: return llvm::Type::getInt32Ty(ctx_);
+      case TypeKind::Struct: {
+        auto it = struct_tys_.find(tid);
+        if (it != struct_tys_.end()) return it->second;
+        return llvm::StructType::get(ctx_);
+      }
+      default:
+        return llvm::Type::getInt64Ty(ctx_);
+    }
+  }
+
+  void declare_runtime_helpers() {
+    llvm::Type *void_ty = llvm::Type::getVoidTy(ctx_);
+    llvm::Type *i64_ty = llvm::Type::getInt64Ty(ctx_);
+    llvm::Type *f64_ty = llvm::Type::getDoubleTy(ctx_);
+    llvm::Type *ptr_ty = llvm::PointerType::getUnqual(ctx_);
+
+    string_ty_ = llvm::StructType::create(ctx_, {ptr_ty, i64_ty}, "awl.String");
+
+    trap_overflow_ = mod_.getOrInsertFunction(
+        "awl_trap_overflow", llvm::FunctionType::get(void_ty, false));
+    trap_div_zero_ = mod_.getOrInsertFunction(
+        "awl_trap_div_zero", llvm::FunctionType::get(void_ty, false));
+    trap_shift_ = mod_.getOrInsertFunction(
+        "awl_trap_shift", llvm::FunctionType::get(void_ty, false));
+    trap_assert_ = mod_.getOrInsertFunction(
+        "awl_trap_assert", llvm::FunctionType::get(void_ty, {ptr_ty}, false));
+
+    print_i64_ = mod_.getOrInsertFunction(
+        "awl_print_i64", llvm::FunctionType::get(void_ty, {i64_ty}, false));
+    print_f64_ = mod_.getOrInsertFunction(
+        "awl_print_f64", llvm::FunctionType::get(void_ty, {f64_ty}, false));
+    print_str_ = mod_.getOrInsertFunction(
+        "awl_print_str", llvm::FunctionType::get(void_ty, {ptr_ty, i64_ty}, false));
+  }
+
+  void build_struct_types() {
+    for (TypeId tid : ir_.struct_types) {
+      struct_tys_[tid] = llvm::StructType::create(ctx_, "awl.struct." + types_.format_type(tid));
+    }
+    for (TypeId tid : ir_.struct_types) {
+      const TypeInfo &ti = types_.info(tid);
+      std::vector<llvm::Type *> field_tys;
+      field_tys.reserve(ti.fields.size());
+      for (const auto &f : ti.fields) field_tys.push_back(lower_type(f.type));
+      struct_tys_[tid]->setBody(field_tys, /*isPacked=*/false);
+    }
+  }
+
+  void declare_functions() {
+    for (const IrFunction &fn : ir_.functions) {
+      std::vector<llvm::Type *> ptypes;
+      ptypes.reserve(fn.params.size());
+      for (const auto &p : fn.params) {
+        if (p.ownership == OwnershipMod::Inout) {
+          ptypes.push_back(llvm::PointerType::getUnqual(ctx_));
+        } else {
+          ptypes.push_back(lower_type(p.type));
+        }
+      }
+      llvm::Type *rty = lower_type(fn.return_type);
+      std::string sym = (fn.link_name == "main") ? "awl_user_main" : fn.link_name;
+      llvm::FunctionType *fty = llvm::FunctionType::get(rty, ptypes, false);
+      llvm::Function *lf = llvm::Function::Create(
+          fty, llvm::Function::ExternalLinkage, sym, mod_);
+      if (fn.return_type == types_.bool_ty()) {
+        lf->addRetAttr(llvm::Attribute::ZExt);
+      }
+      funcs_[fn.link_name] = lf;
+
+      if (fn.link_name == "main" && !fn.is_extern) {
+        emit_c_main_wrapper(lf, fn.return_type);
+      }
+    }
+  }
+
+  void emit_c_main_wrapper(llvm::Function *user_main, TypeId ret_ty) {
+    llvm::Type *i32_ty = llvm::Type::getInt32Ty(ctx_);
+    llvm::FunctionType *mty = llvm::FunctionType::get(i32_ty, false);
+    llvm::Function *cmain = llvm::Function::Create(
+        mty, llvm::Function::ExternalLinkage, "main", mod_);
+    llvm::BasicBlock *entry = llvm::BasicBlock::Create(ctx_, "entry", cmain);
+    builder_.SetInsertPoint(entry);
+    if (ret_ty == types_.void_ty()) {
+      builder_.CreateCall(user_main);
+      builder_.CreateRet(llvm::ConstantInt::get(i32_ty, 0));
+    } else if (types_.is_integer(ret_ty)) {
+      llvm::Value *rv = builder_.CreateCall(user_main);
+      llvm::Value *code = (rv->getType() == i32_ty)
+                              ? rv
+                              : builder_.CreateIntCast(rv, i32_ty, true);
+      builder_.CreateRet(code);
+    } else {
+      builder_.CreateCall(user_main);
+      builder_.CreateRet(llvm::ConstantInt::get(i32_ty, 0));
+    }
+  }
+
+  llvm::Value *emit_checked_arith(llvm::Function *cur_fn, IrOp op, TypeId ty,
+                                  llvm::Value *lhs, llvm::Value *rhs) {
+    bool is_signed = types_.is_signed_int(ty);
+    llvm::Intrinsic::ID id = llvm::Intrinsic::not_intrinsic;
+    if (op == IrOp::AddChecked) {
+      id = is_signed ? llvm::Intrinsic::sadd_with_overflow
+                     : llvm::Intrinsic::uadd_with_overflow;
+    } else if (op == IrOp::SubChecked) {
+      id = is_signed ? llvm::Intrinsic::ssub_with_overflow
+                     : llvm::Intrinsic::usub_with_overflow;
+    } else {
+      id = is_signed ? llvm::Intrinsic::smul_with_overflow
+                     : llvm::Intrinsic::umul_with_overflow;
+    }
+    llvm::Function *intr =
+        llvm::Intrinsic::getOrInsertDeclaration(&mod_, id, {lhs->getType()});
+    llvm::Value *agg = builder_.CreateCall(intr, {lhs, rhs});
+    llvm::Value *val = builder_.CreateExtractValue(agg, 0);
+    llvm::Value *ovf = builder_.CreateExtractValue(agg, 1);
+
+    llvm::BasicBlock *trap_bb = llvm::BasicBlock::Create(ctx_, "ovf.trap", cur_fn);
+    llvm::BasicBlock *cont_bb = llvm::BasicBlock::Create(ctx_, "ovf.ok", cur_fn);
+    builder_.CreateCondBr(ovf, trap_bb, cont_bb);
+
+    builder_.SetInsertPoint(trap_bb);
+    builder_.CreateCall(trap_overflow_);
+    builder_.CreateUnreachable();
+
+    builder_.SetInsertPoint(cont_bb);
+    return val;
+  }
+
+  llvm::Value *emit_checked_div_rem(llvm::Function *cur_fn, IrOp op, TypeId ty,
+                                    llvm::Value *lhs, llvm::Value *rhs) {
+    bool is_signed = types_.is_signed_int(ty);
+    llvm::Value *zero = llvm::ConstantInt::get(rhs->getType(), 0);
+    llvm::Value *bad = builder_.CreateICmpEQ(rhs, zero);
+    if (is_signed) {
+      uint32_t bits = types_.int_bit_width(ty);
+      llvm::APInt min_val = llvm::APInt::getSignedMinValue(bits);
+      llvm::Value *is_min =
+          builder_.CreateICmpEQ(lhs, llvm::ConstantInt::get(lhs->getType(), min_val));
+      llvm::Value *is_neg1 =
+          builder_.CreateICmpEQ(rhs, llvm::ConstantInt::getSigned(rhs->getType(), -1));
+      bad = builder_.CreateOr(bad, builder_.CreateAnd(is_min, is_neg1));
+    }
+    llvm::BasicBlock *trap_bb = llvm::BasicBlock::Create(ctx_, "div.trap", cur_fn);
+    llvm::BasicBlock *cont_bb = llvm::BasicBlock::Create(ctx_, "div.ok", cur_fn);
+    builder_.CreateCondBr(bad, trap_bb, cont_bb);
+
+    builder_.SetInsertPoint(trap_bb);
+    builder_.CreateCall(trap_div_zero_);
+    builder_.CreateUnreachable();
+
+    builder_.SetInsertPoint(cont_bb);
+    if (op == IrOp::DivChecked) {
+      return is_signed ? builder_.CreateSDiv(lhs, rhs)
+                       : builder_.CreateUDiv(lhs, rhs);
+    }
+    return is_signed ? builder_.CreateSRem(lhs, rhs)
+                     : builder_.CreateURem(lhs, rhs);
+  }
+
+  llvm::Value *emit_checked_shift(llvm::Function *cur_fn, IrOp op, TypeId ty,
+                                  llvm::Value *lhs, llvm::Value *rhs) {
+    uint32_t bits = types_.int_bit_width(ty);
+    llvm::Value *limit = llvm::ConstantInt::get(rhs->getType(), bits);
+    llvm::Value *bad = builder_.CreateICmpUGE(rhs, limit);
+    llvm::BasicBlock *trap_bb = llvm::BasicBlock::Create(ctx_, "sh.trap", cur_fn);
+    llvm::BasicBlock *cont_bb = llvm::BasicBlock::Create(ctx_, "sh.ok", cur_fn);
+    builder_.CreateCondBr(bad, trap_bb, cont_bb);
+
+    builder_.SetInsertPoint(trap_bb);
+    builder_.CreateCall(trap_shift_);
+    builder_.CreateUnreachable();
+
+    builder_.SetInsertPoint(cont_bb);
+    if (op == IrOp::Shl) return builder_.CreateShl(lhs, rhs);
+    return types_.is_signed_int(ty) ? builder_.CreateAShr(lhs, rhs)
+                                    : builder_.CreateLShr(lhs, rhs);
+  }
+
+  bool emit_function(const IrFunction &fn) {
+    llvm::Function *lf = funcs_.at(fn.link_name);
+    std::vector<llvm::BasicBlock *> bbs(fn.blocks.size(), nullptr);
+    for (size_t i = 0; i < fn.blocks.size(); ++i) {
+      bbs[i] = llvm::BasicBlock::Create(ctx_, fn.blocks[i].name, lf);
+    }
+    std::vector<llvm::Value *> vals(fn.value_types.size(), nullptr);
+
+    for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+      builder_.SetInsertPoint(bbs[bi]);
+      for (const IrInst &inst : fn.blocks[bi].insts) {
+        llvm::Value *res = nullptr;
+        switch (inst.op) {
+          case IrOp::ConstInt:
+            res = llvm::ConstantInt::get(lower_type(inst.type), inst.int_imm,
+                                         types_.is_signed_int(inst.type));
+            break;
+          case IrOp::ConstFloat:
+            res = llvm::ConstantFP::get(lower_type(inst.type), inst.float_imm);
+            break;
+          case IrOp::ConstBool:
+            res = llvm::ConstantInt::get(llvm::Type::getInt1Ty(ctx_),
+                                         inst.bool_imm ? 1 : 0);
+            break;
+          case IrOp::ConstString: {
+            const std::string &s = ir_.string_literals[inst.aux_index];
+            llvm::Value *gptr = builder_.CreateGlobalString(s, "awl.str");
+            llvm::Value *len = llvm::ConstantInt::get(
+                llvm::Type::getInt64Ty(ctx_), static_cast<uint64_t>(s.size()));
+            llvm::Value *agg = llvm::PoisonValue::get(string_ty_);
+            agg = builder_.CreateInsertValue(agg, gptr, 0);
+            res = builder_.CreateInsertValue(agg, len, 1);
+            break;
+          }
+          case IrOp::Param:
+            res = lf->getArg(inst.aux_index);
+            break;
+          case IrOp::Alloca: {
+            llvm::IRBuilder<> entry_b(&lf->getEntryBlock(),
+                                      lf->getEntryBlock().begin());
+            res = entry_b.CreateAlloca(lower_type(inst.type));
+            break;
+          }
+          case IrOp::Load:
+            res = builder_.CreateLoad(lower_type(inst.type), vals[inst.operands[0]]);
+            break;
+          case IrOp::Store:
+            builder_.CreateStore(vals[inst.operands[1]], vals[inst.operands[0]]);
+            break;
+          case IrOp::FieldPtr: {
+            TypeId base_ty = fn.value_types[inst.operands[0]];
+            llvm::Type *sty = lower_type(base_ty);
+            res = builder_.CreateStructGEP(sty, vals[inst.operands[0]], inst.aux_index);
+            break;
+          }
+          case IrOp::AddChecked:
+          case IrOp::SubChecked:
+          case IrOp::MulChecked:
+            res = emit_checked_arith(lf, inst.op, inst.type,
+                                     vals[inst.operands[0]], vals[inst.operands[1]]);
+            break;
+          case IrOp::DivChecked:
+          case IrOp::RemChecked:
+            res = emit_checked_div_rem(lf, inst.op, inst.type,
+                                       vals[inst.operands[0]], vals[inst.operands[1]]);
+            break;
+          case IrOp::AddWrap:
+            res = builder_.CreateAdd(vals[inst.operands[0]], vals[inst.operands[1]]);
+            break;
+          case IrOp::SubWrap:
+            res = builder_.CreateSub(vals[inst.operands[0]], vals[inst.operands[1]]);
+            break;
+          case IrOp::MulWrap:
+            res = builder_.CreateMul(vals[inst.operands[0]], vals[inst.operands[1]]);
+            break;
+          case IrOp::FAdd:
+            res = builder_.CreateFAdd(vals[inst.operands[0]], vals[inst.operands[1]]);
+            break;
+          case IrOp::FSub:
+            res = builder_.CreateFSub(vals[inst.operands[0]], vals[inst.operands[1]]);
+            break;
+          case IrOp::FMul:
+            res = builder_.CreateFMul(vals[inst.operands[0]], vals[inst.operands[1]]);
+            break;
+          case IrOp::FDiv:
+            res = builder_.CreateFDiv(vals[inst.operands[0]], vals[inst.operands[1]]);
+            break;
+          case IrOp::Neg:
+            res = types_.is_float(inst.type)
+                      ? builder_.CreateFNeg(vals[inst.operands[0]])
+                      : emit_checked_arith(
+                            lf, IrOp::SubChecked, inst.type,
+                            llvm::ConstantInt::get(lower_type(inst.type), 0),
+                            vals[inst.operands[0]]);
+            break;
+          case IrOp::LogNot:
+            res = builder_.CreateNot(vals[inst.operands[0]]);
+            break;
+          case IrOp::BitNot:
+            res = builder_.CreateNot(vals[inst.operands[0]]);
+            break;
+          case IrOp::BitAnd:
+            res = builder_.CreateAnd(vals[inst.operands[0]], vals[inst.operands[1]]);
+            break;
+          case IrOp::BitOr:
+            res = builder_.CreateOr(vals[inst.operands[0]], vals[inst.operands[1]]);
+            break;
+          case IrOp::BitXor:
+            res = builder_.CreateXor(vals[inst.operands[0]], vals[inst.operands[1]]);
+            break;
+          case IrOp::Shl:
+          case IrOp::Shr:
+            res = emit_checked_shift(lf, inst.op, inst.type,
+                                     vals[inst.operands[0]], vals[inst.operands[1]]);
+            break;
+          case IrOp::CmpEq:
+          case IrOp::CmpNe:
+          case IrOp::CmpLt:
+          case IrOp::CmpLe:
+          case IrOp::CmpGt:
+          case IrOp::CmpGe: {
+            TypeId op_ty = fn.value_types[inst.operands[0]];
+            llvm::Value *a = vals[inst.operands[0]];
+            llvm::Value *b = vals[inst.operands[1]];
+            if (types_.is_float(op_ty)) {
+              switch (inst.op) {
+                case IrOp::CmpEq: res = builder_.CreateFCmpOEQ(a, b); break;
+                case IrOp::CmpNe: res = builder_.CreateFCmpUNE(a, b); break;
+                case IrOp::CmpLt: res = builder_.CreateFCmpOLT(a, b); break;
+                case IrOp::CmpLe: res = builder_.CreateFCmpOLE(a, b); break;
+                case IrOp::CmpGt: res = builder_.CreateFCmpOGT(a, b); break;
+                case IrOp::CmpGe: res = builder_.CreateFCmpOGE(a, b); break;
+                default: break;
+              }
+            } else {
+              bool sg = types_.is_signed_int(op_ty);
+              switch (inst.op) {
+                case IrOp::CmpEq: res = builder_.CreateICmpEQ(a, b); break;
+                case IrOp::CmpNe: res = builder_.CreateICmpNE(a, b); break;
+                case IrOp::CmpLt: res = sg ? builder_.CreateICmpSLT(a, b) : builder_.CreateICmpULT(a, b); break;
+                case IrOp::CmpLe: res = sg ? builder_.CreateICmpSLE(a, b) : builder_.CreateICmpULE(a, b); break;
+                case IrOp::CmpGt: res = sg ? builder_.CreateICmpSGT(a, b) : builder_.CreateICmpUGT(a, b); break;
+                case IrOp::CmpGe: res = sg ? builder_.CreateICmpSGE(a, b) : builder_.CreateICmpUGE(a, b); break;
+                default: break;
+              }
+            }
+            break;
+          }
+          case IrOp::Cast: {
+            TypeId src_ty = fn.value_types[inst.operands[0]];
+            TypeId dst_ty = inst.type;
+            llvm::Value *v = vals[inst.operands[0]];
+            llvm::Type *dt = lower_type(dst_ty);
+            if (src_ty == dst_ty) {
+              res = v;
+            } else if (types_.is_integer(src_ty) && types_.is_integer(dst_ty)) {
+              res = builder_.CreateIntCast(v, dt, types_.is_signed_int(src_ty));
+            } else if (src_ty == types_.bool_ty() && types_.is_integer(dst_ty)) {
+              res = builder_.CreateZExt(v, dt);
+            } else if (types_.is_integer(src_ty) && types_.is_float(dst_ty)) {
+              res = types_.is_signed_int(src_ty) ? builder_.CreateSIToFP(v, dt)
+                                                 : builder_.CreateUIToFP(v, dt);
+            } else if (types_.is_float(src_ty) && types_.is_integer(dst_ty)) {
+              res = types_.is_signed_int(dst_ty) ? builder_.CreateFPToSI(v, dt)
+                                                 : builder_.CreateFPToUI(v, dt);
+            } else if (types_.is_float(src_ty) && types_.is_float(dst_ty)) {
+              res = builder_.CreateFPCast(v, dt);
+            } else {
+              res = v;
+            }
+            break;
+          }
+          case IrOp::MoveVal:
+            res = vals[inst.operands[0]];
+            break;
+          case IrOp::StructInit: {
+            llvm::Type *sty = lower_type(inst.type);
+            llvm::Value *agg = llvm::PoisonValue::get(sty);
+            for (unsigned idx = 0; idx < inst.operands.size(); ++idx) {
+              agg = builder_.CreateInsertValue(agg, vals[inst.operands[idx]], idx);
+            }
+            res = agg;
+            break;
+          }
+          case IrOp::StructExtract:
+            res = builder_.CreateExtractValue(vals[inst.operands[0]], inst.aux_index);
+            break;
+          case IrOp::CallDirect:
+          case IrOp::CallExtern: {
+            llvm::Function *callee = funcs_.at(inst.callee_name);
+            std::vector<llvm::Value *> args;
+            args.reserve(inst.operands.size());
+            for (ValueId oid : inst.operands) args.push_back(vals[oid]);
+            res = builder_.CreateCall(callee, args);
+            break;
+          }
+          case IrOp::PrintInt:
+            builder_.CreateCall(print_i64_, {vals[inst.operands[0]]});
+            break;
+          case IrOp::PrintFloat:
+            builder_.CreateCall(print_f64_, {vals[inst.operands[0]]});
+            break;
+          case IrOp::PrintStr: {
+            llvm::Value *sv = vals[inst.operands[0]];
+            llvm::Value *ptr = builder_.CreateExtractValue(sv, 0);
+            llvm::Value *len = builder_.CreateExtractValue(sv, 1);
+            builder_.CreateCall(print_str_, {ptr, len});
+            break;
+          }
+          case IrOp::AssertCheck: {
+            llvm::BasicBlock *trap_bb = llvm::BasicBlock::Create(ctx_, "assert.fail", lf);
+            llvm::BasicBlock *ok_bb = llvm::BasicBlock::Create(ctx_, "assert.ok", lf);
+            builder_.CreateCondBr(vals[inst.operands[0]], ok_bb, trap_bb);
+            builder_.SetInsertPoint(trap_bb);
+            llvm::Value *msg = builder_.CreateGlobalString("assert", "awl.assert");
+            builder_.CreateCall(trap_assert_, {msg});
+            builder_.CreateUnreachable();
+            builder_.SetInsertPoint(ok_bb);
+            break;
+          }
+          case IrOp::ContractReq:
+          case IrOp::ContractEns:
+          case IrOp::AssumeAxiom:
+          case IrOp::BorrowBegin:
+          case IrOp::BorrowEnd:
+          case IrOp::Drop:
+          case IrOp::Retain:
+          case IrOp::Release:
+            break;
+          case IrOp::Ret:
+            if (inst.operands.empty()) builder_.CreateRetVoid();
+            else builder_.CreateRet(vals[inst.operands[0]]);
+            break;
+          case IrOp::Br:
+            builder_.CreateBr(bbs[inst.target_bb]);
+            break;
+          case IrOp::CondBr:
+            builder_.CreateCondBr(vals[inst.operands[0]], bbs[inst.target_bb],
+                                  bbs[inst.else_bb]);
+            break;
+          case IrOp::Unreachable:
+            builder_.CreateUnreachable();
+            break;
+        }
+        if (inst.result != kInvalidValue) vals[inst.result] = res;
+      }
+    }
+    return true;
+  }
+
+  llvm::LLVMContext &ctx_;
+  llvm::Module &mod_;
+  const IrModule &ir_;
+  const TypeRegistry &types_;
+  llvm::IRBuilder<> builder_;
+
+  llvm::StructType *string_ty_ = nullptr;
+  llvm::FunctionCallee trap_overflow_;
+  llvm::FunctionCallee trap_div_zero_;
+  llvm::FunctionCallee trap_shift_;
+  llvm::FunctionCallee trap_assert_;
+  llvm::FunctionCallee print_i64_;
+  llvm::FunctionCallee print_f64_;
+  llvm::FunctionCallee print_str_;
+  std::unordered_map<TypeId, llvm::StructType *> struct_tys_;
+  std::unordered_map<std::string, llvm::Function *> funcs_;
+};
+
+}  // namespace
+
+bool generate_code(const IrModule &ir, const TypeRegistry &types,
+                   const CodegenOptions &opts, DiagnosticEngine &diags,
+                   std::string *out_text) {
+  ensure_llvm_targets_initialized();
+
+  llvm::Triple triple(opts.target_triple);
+  std::string target_err;
+  const llvm::Target *target = llvm::TargetRegistry::lookupTarget(triple, target_err);
+  if (!target) {
+    diags.error("CG0001", SourceSpan{}, "LLVM target lookup failed: " + target_err);
+    return false;
+  }
+
+  llvm::TargetOptions topts;
+  auto opt_lvl = llvm::CodeGenOptLevel::None;
+  if (opts.opt_level == 1) opt_lvl = llvm::CodeGenOptLevel::Less;
+  else if (opts.opt_level == 2) opt_lvl = llvm::CodeGenOptLevel::Default;
+  else if (opts.opt_level >= 3) opt_lvl = llvm::CodeGenOptLevel::Aggressive;
+
+  std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(
+      triple, "generic", "", topts, llvm::Reloc::PIC_, std::nullopt, opt_lvl));
+  if (!tm) {
+    diags.error("CG0002", SourceSpan{}, "failed to create LLVM TargetMachine");
+    return false;
+  }
+
+  llvm::LLVMContext ctx;
+  llvm::Module mod("awl_module", ctx);
+  mod.setTargetTriple(triple);
+  mod.setDataLayout(tm->createDataLayout());
+
+  LlvmEmitter emitter(ctx, mod, ir, types);
+  if (!emitter.emit_module()) return false;
+
+  // NOTE (LLVM Verifier audit): verifyModule returns TRUE on error!
+  std::string verify_err;
+  llvm::raw_string_ostream verify_os(verify_err);
+  if (llvm::verifyModule(mod, &verify_os)) {
+    verify_os.flush();
+    diags.error("CG0003", SourceSpan{},
+                "internal compiler error: invalid LLVM IR generated:\n" + verify_err);
+    return false;
+  }
+
+  if (opts.opt_level > 0) {
+    llvm::LoopAnalysisManager lam;
+    llvm::FunctionAnalysisManager fam;
+    llvm::CGSCCAnalysisManager cgam;
+    llvm::ModuleAnalysisManager mam;
+    llvm::PassBuilder pb(tm.get());
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+
+    llvm::OptimizationLevel ol = (opts.opt_level == 1)   ? llvm::OptimizationLevel::O1
+                                 : (opts.opt_level == 2) ? llvm::OptimizationLevel::O2
+                                                         : llvm::OptimizationLevel::O3;
+    llvm::ModulePassManager mpm = pb.buildPerModuleDefaultPipeline(ol);
+    mpm.run(mod, mam);
+  }
+
+  if (opts.emit == EmitKind::LlvmIr) {
+    std::string buf;
+    llvm::raw_string_ostream os(buf);
+    mod.print(os, nullptr);
+    os.flush();
+    if (opts.output_path.empty() || opts.output_path == "-") {
+      if (out_text) *out_text = std::move(buf);
+    } else {
+      std::error_code ec;
+      llvm::raw_fd_ostream out(opts.output_path, ec, llvm::sys::fs::OF_Text);
+      if (ec) {
+        diags.error("CG0004", SourceSpan{}, "cannot write LLVM IR: " + ec.message());
+        return false;
+      }
+      out << buf;
+    }
+    return true;
+  }
+
+  llvm::CodeGenFileType cg_ft = (opts.emit == EmitKind::Assembly)
+                                    ? llvm::CodeGenFileType::AssemblyFile
+                                    : llvm::CodeGenFileType::ObjectFile;
+
+  if (opts.emit == EmitKind::Assembly &&
+      (opts.output_path.empty() || opts.output_path == "-")) {
+    llvm::SmallString<4096> sbuf;
+    llvm::raw_svector_ostream sos(sbuf);
+    llvm::legacy::PassManager pm;
+    if (tm->addPassesToEmitFile(pm, sos, nullptr, cg_ft)) {
+      diags.error("CG0005", SourceSpan{}, "TargetMachine cannot emit assembly");
+      return false;
+    }
+    pm.run(mod);
+    if (out_text) *out_text = std::string(sbuf.str());
+    return true;
+  }
+
+  std::error_code ec;
+  llvm::raw_fd_ostream dest(opts.output_path, ec, llvm::sys::fs::OF_None);
+  if (ec) {
+    diags.error("CG0004", SourceSpan{},
+                "cannot open output file '" + opts.output_path + "': " + ec.message());
+    return false;
+  }
+  llvm::legacy::PassManager pm;
+  if (tm->addPassesToEmitFile(pm, dest, nullptr, cg_ft)) {
+    diags.error("CG0005", SourceSpan{}, "TargetMachine cannot emit target object file");
+    return false;
+  }
+  pm.run(mod);
+  dest.flush();
+  return true;
+}
+
+}  // namespace awl
