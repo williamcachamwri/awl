@@ -5,14 +5,21 @@
 #include <stdint.h>
 
 #ifdef __cplusplus
+#include <atomic>
+#define AWL_NORETURN [[noreturn]]
+#define AWL_ATOMIC_I64 std::atomic<int64_t>
 extern "C" {
+#else
+#include <stdatomic.h>
+#define AWL_NORETURN _Noreturn
+#define AWL_ATOMIC_I64 _Atomic int64_t
 #endif
 
 // Deterministic safety traps (never return)
-_Noreturn void awl_trap_overflow(void);
-_Noreturn void awl_trap_div_zero(void);
-_Noreturn void awl_trap_shift(void);
-_Noreturn void awl_trap_assert(const char *msg);
+AWL_NORETURN void awl_trap_overflow(void);
+AWL_NORETURN void awl_trap_div_zero(void);
+AWL_NORETURN void awl_trap_shift(void);
+AWL_NORETURN void awl_trap_assert(const char *msg);
 
 // Minimal I/O helpers
 void awl_print_i64(int64_t value);
@@ -31,7 +38,7 @@ typedef struct awl_type_descriptor {
 
 typedef struct awl_object_header {
   const awl_type_descriptor *descriptor;
-  _Atomic int64_t strong_rc;
+  AWL_ATOMIC_I64 strong_rc;
 } awl_object_header;
 
 void *awl_alloc_object(const awl_type_descriptor *desc);

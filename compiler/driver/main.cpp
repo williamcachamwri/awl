@@ -14,6 +14,7 @@
 #include "Lexer.h"
 #include "LlvmCodegen.h"
 #include "Optimizer.h"
+#include "OwnershipChecker.h"
 #include "Parser.h"
 #include "Sema.h"
 #include "SourceManager.h"
@@ -215,6 +216,12 @@ int main(int argc, char **argv) {
   awl::Sema sema(ast, interner, types, diags);
   awl::SemaResult sres = sema.analyze();
   if (diags.has_errors()) {
+    diags.print_all(sm, std::cerr);
+    return 1;
+  }
+
+  if (!awl::check_ownership(ast, sres, interner, types, diags) ||
+      diags.has_errors()) {
     diags.print_all(sm, std::cerr);
     return 1;
   }

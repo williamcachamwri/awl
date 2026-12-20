@@ -27,3 +27,15 @@ target_link_libraries(awl_ir_opt_test
   PRIVATE awl_optimizer awl_parser awl_compiler_flags
 )
 add_test(NAME awl_ir_opt_test COMMAND awl_ir_opt_test)
+
+add_executable(awl_ownership_test ownership_test.cpp)
+target_link_libraries(awl_ownership_test
+  PRIVATE awl_ownership awl_parser awl_compiler_flags
+)
+add_test(NAME awl_ownership_test COMMAND awl_ownership_test)
+
+add_executable(awl_runtime_arc_test runtime_arc_test.cpp)
+target_link_libraries(awl_runtime_arc_test
+  PRIVATE awl_runtime awl_compiler_flags
+)
+add_test(NAME awl_runtime_arc_test COMMAND awl_runtime_arc_test)
