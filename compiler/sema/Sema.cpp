@@ -38,7 +38,8 @@ SemaResult Sema::analyze() {
     const Decl &d = mod_.decls[did];
     if (d.kind == DeclKind::Func && d.body != kInvalidStmt) {
       check_func_body(did);
-    } else if (d.kind == DeclKind::Struct || d.kind == DeclKind::Class) {
+    } else if (d.kind == DeclKind::Struct || d.kind == DeclKind::Class ||
+               d.kind == DeclKind::Enum) {
       for (DeclId mem_id : d.members) {
         const Decl &mem = mod_.decls[mem_id];
         if (mem.kind == DeclKind::Func && mem.body != kInvalidStmt) {
@@ -181,7 +182,9 @@ void Sema::resolve_nominal_layouts() {
       std::vector<EnumVariantInfo> variants;
       uint32_t tag = 0;
       uint32_t max_payload = 0;
+      uint32_t max_payload_align = 1;
       uint32_t max_align = 4;
+      bool any_noncopyable = types_.info(tid).is_noncopyable;
       for (const auto &ec : d.enum_cases) {
         EnumVariantInfo vi;
         vi.name = ec.name;
@@ -189,19 +192,34 @@ void Sema::resolve_nominal_layouts() {
         uint32_t psize = 0;
         for (TypeRefId pt : ec.payload_types) {
           TypeId ptid = resolve_type_ref(pt);
+          if (ptid == tid) {
+            diags_.error("S0003", ec.span,
+                         "recursive value enum '" + types_.format_type(tid) +
+                             "' has infinite size");
+            continue;
+          }
           vi.payload_types.push_back(ptid);
           const TypeInfo &pti = types_.info(ptid);
           uint32_t pa = std::max<uint32_t>(1, pti.align);
-          psize = align_up(psize, pa) + pti.size;
+          psize = align_up(psize, pa);
+          vi.payload_offsets.push_back(psize);
+          psize += pti.size;
+          max_payload_align = std::max(max_payload_align, pa);
           max_align = std::max(max_align, pa);
+          if (pti.is_noncopyable) any_noncopyable = true;
         }
-        max_payload = std::max(max_payload, psize);
+        max_payload = std::max(max_payload, align_up(psize, max_payload_align));
         variants.push_back(std::move(vi));
       }
       TypeInfo &ti = types_.mut_info(tid);
       ti.variants = std::move(variants);
+      ti.enum_payload_size = max_payload;
+      ti.enum_payload_align = max_payload_align;
       ti.align = max_align;
-      ti.size = (max_payload == 0) ? 4u : align_up(align_up(4u, max_align) + max_payload, max_align);
+      ti.size = (max_payload == 0)
+                    ? 4u
+                    : align_up(align_up(4u, max_payload_align) + max_payload, max_align);
+      ti.is_noncopyable = any_noncopyable;
     }
   }
 }
@@ -261,7 +279,8 @@ void Sema::resolve_func_signatures() {
     const Decl &d = mod_.decls[did];
     if (d.kind == DeclKind::Func) {
       resolve_single_func_sig(did, kInvalidTypeId);
-    } else if (d.kind == DeclKind::Struct || d.kind == DeclKind::Class) {
+    } else if (d.kind == DeclKind::Struct || d.kind == DeclKind::Class ||
+               d.kind == DeclKind::Enum) {
       auto nit = res_.named_types.find(d.name);
       if (nit == res_.named_types.end()) continue;
       TypeId tid = nit->second;
@@ -595,6 +614,160 @@ void Sema::check_stmt(StmtId sid, bool &guarantees_return) {
       pop_scope();
       break;
     }
+    case StmtKind::Switch: {
+      TypeId subj_ty = synth_expr(s.cond);
+      if (subj_ty == types_.error_ty()) break;
+      const TypeInfo &sti = types_.info(subj_ty);
+      bool all_cases_return = !s.switch_cases.empty();
+      bool has_default = false;
+      std::vector<uint32_t> case_tags(s.switch_cases.size(), 0);
+
+      if (sti.kind == TypeKind::Enum) {
+        std::vector<bool> covered(sti.variants.size(), false);
+        for (size_t ci = 0; ci < s.switch_cases.size(); ++ci) {
+          const SwitchCase &sc = s.switch_cases[ci];
+          bool case_ret = false;
+          if (sc.is_default) {
+            if (has_default) {
+              diags_.error("S0026", sc.span, "duplicate 'default' case in switch");
+            }
+            has_default = true;
+            push_scope();
+            for (StmtId bs : sc.body) {
+              bool r = false;
+              check_stmt(bs, r);
+              if (r) case_ret = true;
+            }
+            pop_scope();
+          } else {
+            if (sc.is_int_pattern) {
+              diags_.error("S0018", sc.span,
+                           "integer case pattern cannot match enum '" +
+                               types_.format_type(subj_ty) + "'");
+              all_cases_return = false;
+              continue;
+            }
+            if (sc.enum_type_name != kInvalidSymbolId &&
+                sc.enum_type_name != sti.name) {
+              diags_.error("S0018", sc.span,
+                           "switch case enum '" +
+                               std::string(interner_.str(sc.enum_type_name)) +
+                               "' does not match subject '" +
+                               types_.format_type(subj_ty) + "'");
+              all_cases_return = false;
+              continue;
+            }
+            const EnumVariantInfo *found = nullptr;
+            for (const auto &v : sti.variants) {
+              if (v.name == sc.variant_name) {
+                found = &v;
+                break;
+              }
+            }
+            if (!found) {
+              diags_.error("S0019", sc.span,
+                           "enum '" + types_.format_type(subj_ty) +
+                               "' has no case '" +
+                               std::string(interner_.str(sc.variant_name)) + "'");
+              all_cases_return = false;
+              continue;
+            }
+            if (covered[found->tag]) {
+              diags_.error("S0026", sc.span,
+                           "duplicate switch case '" +
+                               std::string(interner_.str(sc.variant_name)) + "'");
+            }
+            covered[found->tag] = true;
+            case_tags[ci] = found->tag;
+            if (!sc.bindings.empty() &&
+                sc.bindings.size() != found->payload_types.size()) {
+              diags_.error("S0019", sc.span,
+                           "case '" + std::string(interner_.str(sc.variant_name)) +
+                               "' expects " +
+                               std::to_string(found->payload_types.size()) +
+                               " payload binding(s), found " +
+                               std::to_string(sc.bindings.size()));
+            }
+            push_scope();
+            for (size_t bi = 0;
+                 bi < sc.bindings.size() && bi < found->payload_types.size(); ++bi) {
+              if (sc.bindings[bi] != sym_underscore_) {
+                define_local(Binding{sc.bindings[bi], found->payload_types[bi], false,
+                                     OwnershipMod::Default, sc.span});
+              }
+            }
+            for (StmtId bs : sc.body) {
+              bool r = false;
+              check_stmt(bs, r);
+              if (r) case_ret = true;
+            }
+            pop_scope();
+          }
+          if (!case_ret) all_cases_return = false;
+        }
+        bool exhaustive = has_default;
+        if (!has_default) {
+          exhaustive = true;
+          for (size_t vi = 0; vi < sti.variants.size(); ++vi) {
+            if (!covered[vi]) {
+              exhaustive = false;
+              diags_.error("S0025", s.span,
+                           "switch on enum '" + types_.format_type(subj_ty) +
+                               "' is not exhaustive; missing case '" +
+                               std::string(interner_.str(sti.variants[vi].name)) + "'");
+            }
+          }
+        }
+        res_.switch_case_tags[sid] = std::move(case_tags);
+        guarantees_return = exhaustive && all_cases_return;
+      } else if (types_.is_integer(subj_ty)) {
+        std::vector<std::pair<bool, uint64_t>> seen_ints;
+        for (const SwitchCase &sc : s.switch_cases) {
+          bool case_ret = false;
+          if (sc.is_default) {
+            if (has_default) {
+              diags_.error("S0026", sc.span, "duplicate 'default' case in switch");
+            }
+            has_default = true;
+          } else if (sc.is_int_pattern) {
+            if (!types_.fits_int_literal(subj_ty, sc.int_value, sc.is_neg_int)) {
+              diags_.error("S0016", sc.span,
+                           "switch case literal overflows '" +
+                               types_.format_type(subj_ty) + "'");
+            }
+            for (const auto &p : seen_ints) {
+              if (p.first == sc.is_neg_int && p.second == sc.int_value) {
+                diags_.error("S0026", sc.span, "duplicate integer case in switch");
+              }
+            }
+            seen_ints.push_back({sc.is_neg_int, sc.int_value});
+          } else {
+            diags_.error("S0018", sc.span,
+                         "enum pattern cannot match integer type '" +
+                             types_.format_type(subj_ty) + "'");
+          }
+          push_scope();
+          for (StmtId bs : sc.body) {
+            bool r = false;
+            check_stmt(bs, r);
+            if (r) case_ret = true;
+          }
+          pop_scope();
+          if (!case_ret) all_cases_return = false;
+        }
+        if (!has_default) {
+          diags_.error("S0025", s.span,
+                       "switch on integer type '" + types_.format_type(subj_ty) +
+                           "' requires a 'default' case");
+        }
+        guarantees_return = has_default && all_cases_return;
+      } else {
+        diags_.error("S0018", s.span,
+                     "switch subject must be an enum or integer type, found '" +
+                         types_.format_type(subj_ty) + "'");
+      }
+      break;
+    }
     case StmtKind::Return: {
       if (defer_depth_ > 0) {
         diags_.error("S0025", s.span, "cannot 'return' out of a 'defer' block");
@@ -820,6 +993,43 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
   };
 
   if (callee.kind == ExprKind::Member) {
+    // Check enum payload constructor call: EnumName.variant(arg0, ...)
+    if (mod_.exprs[callee.lhs].kind == ExprKind::Ident) {
+      auto nit = res_.named_types.find(mod_.exprs[callee.lhs].ident);
+      if (nit != res_.named_types.end() &&
+          types_.info(nit->second).kind == TypeKind::Enum) {
+        TypeId etid = nit->second;
+        const TypeInfo &eti = types_.info(etid);
+        for (const auto &v : eti.variants) {
+          if (v.name == callee.ident) {
+            if (e.call_args.size() != v.payload_types.size()) {
+              diags_.error("S0019", e.span,
+                           "enum case '" + types_.format_type(etid) + "." +
+                               std::string(interner_.str(v.name)) + "' expects " +
+                               std::to_string(v.payload_types.size()) +
+                               " payload argument(s), found " +
+                               std::to_string(e.call_args.size()));
+              return types_.error_ty();
+            }
+            ResolvedCall rc;
+            rc.kind = CallTargetKind::EnumVariant;
+            rc.target_type = etid;
+            rc.variant_tag = v.tag;
+            for (size_t i = 0; i < v.payload_types.size(); ++i) {
+              check_expr(e.call_args[i].value, v.payload_types[i]);
+              rc.ordered_args.push_back(e.call_args[i].value);
+            }
+            res_.calls[eid] = std::move(rc);
+            return etid;
+          }
+        }
+        diags_.error("S0019", callee.span,
+                     "enum '" + types_.format_type(etid) + "' has no case '" +
+                         std::string(interner_.str(callee.ident)) + "'");
+        return types_.error_ty();
+      }
+    }
+
     TypeId base_ty = synth_expr(callee.lhs);
     if (base_ty == types_.error_ty()) return types_.error_ty();
     auto mit = res_.methods.find(base_ty);
@@ -1159,6 +1369,15 @@ TypeId Sema::synth_expr(ExprId eid) {
           const TypeInfo &eti = types_.info(nit->second);
           for (const auto &v : eti.variants) {
             if (v.name == e.ident) {
+              if (!v.payload_types.empty()) {
+                diags_.error("S0019", e.span,
+                             "enum case '" + types_.format_type(nit->second) + "." +
+                                 std::string(interner_.str(v.name)) +
+                                 "' requires " +
+                                 std::to_string(v.payload_types.size()) +
+                                 " payload argument(s)");
+                return types_.error_ty();
+              }
               res_.enum_variant_tag[eid] = v.tag;
               res_.expr_types[eid] = nit->second;
               return nit->second;

@@ -146,6 +146,7 @@ enum class StmtKind : uint8_t {
   If,
   While,
   ForIn,
+  Switch,
   Return,
   Throw,
   Break,
@@ -156,6 +157,18 @@ enum class StmtKind : uint8_t {
   Assume,
   Assign,
   Expr,
+};
+
+struct SwitchCase {
+  bool is_default = false;
+  bool is_int_pattern = false;
+  bool is_neg_int = false;
+  uint64_t int_value = 0;
+  SymbolId enum_type_name = kInvalidSymbolId;
+  SymbolId variant_name = kInvalidSymbolId;
+  std::vector<SymbolId> bindings;
+  std::vector<StmtId> body;
+  SourceSpan span;
 };
 
 struct Stmt {
@@ -179,6 +192,7 @@ struct Stmt {
   AssignOp assign_op = AssignOp::Assign;
   ExprId target = kInvalidExpr;
   ExprId value = kInvalidExpr;
+  std::vector<SwitchCase> switch_cases;
 };
 
 struct Param {

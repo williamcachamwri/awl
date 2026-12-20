@@ -44,6 +44,7 @@ class LlvmEmitter {
     declare_runtime_helpers();
     build_struct_types();
     build_class_types();
+    build_enum_types();
     declare_functions();
     build_class_descriptors();
     for (const IrFunction &fn : ir_.functions) {
@@ -80,7 +81,11 @@ class LlvmEmitter {
         }
         return llvm::StructType::get(ctx_, {llvm::Type::getInt1Ty(ctx_),
                                             lower_type(ti.inner)});
-      case TypeKind::Enum: return llvm::Type::getInt32Ty(ctx_);
+      case TypeKind::Enum: {
+        auto it = enum_tys_.find(tid);
+        if (it != enum_tys_.end()) return it->second;
+        return llvm::Type::getInt32Ty(ctx_);
+      }
       case TypeKind::Struct: {
         auto it = struct_tys_.find(tid);
         if (it != struct_tys_.end()) return it->second;
@@ -151,6 +156,24 @@ class LlvmEmitter {
       field_tys.push_back(obj_hdr_ty_);
       for (const auto &f : ti.fields) field_tys.push_back(lower_type(f.type));
       class_tys_[tid]->setBody(field_tys, /*isPacked=*/false);
+    }
+  }
+
+  void build_enum_types() {
+    llvm::Type *i32_ty = llvm::Type::getInt32Ty(ctx_);
+    for (TypeId tid : ir_.enum_types) {
+      const TypeInfo &ti = types_.info(tid);
+      if (ti.enum_payload_size == 0) continue;
+      uint32_t pa = std::max<uint32_t>(1, ti.enum_payload_align);
+      llvm::Type *unit_ty = (pa >= 8)   ? llvm::Type::getInt64Ty(ctx_)
+                            : (pa >= 4) ? llvm::Type::getInt32Ty(ctx_)
+                            : (pa >= 2) ? llvm::Type::getInt16Ty(ctx_)
+                                        : llvm::Type::getInt8Ty(ctx_);
+      uint32_t unit_sz = (pa >= 8) ? 8u : (pa >= 4) ? 4u : (pa >= 2) ? 2u : 1u;
+      uint32_t count = (ti.enum_payload_size + unit_sz - 1u) / unit_sz;
+      llvm::ArrayType *payload_arr = llvm::ArrayType::get(unit_ty, count);
+      enum_tys_[tid] = llvm::StructType::create(
+          ctx_, {i32_ty, payload_arr}, "awl.enum." + types_.format_type(tid));
     }
   }
 
@@ -555,6 +578,57 @@ class LlvmEmitter {
           case IrOp::StructExtract:
             res = builder_.CreateExtractValue(vals[inst.operands[0]], inst.aux_index);
             break;
+          case IrOp::EnumInit: {
+            const TypeInfo &eti = types_.info(inst.type);
+            if (eti.enum_payload_size == 0) {
+              res = llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), inst.aux_index);
+            } else {
+              llvm::StructType *ety = enum_tys_.at(inst.type);
+              llvm::IRBuilder<> eb(&lf->getEntryBlock(), lf->getEntryBlock().begin());
+              llvm::AllocaInst *tmp = eb.CreateAlloca(ety, nullptr, "enum.tmp");
+              llvm::Value *tag_ptr = builder_.CreateStructGEP(ety, tmp, 0);
+              builder_.CreateStore(
+                  llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), inst.aux_index),
+                  tag_ptr);
+              if (!inst.operands.empty()) {
+                llvm::Value *pay_ptr = builder_.CreateStructGEP(ety, tmp, 1);
+                const auto &var = eti.variants[inst.aux_index];
+                llvm::Type *i8_ty = llvm::Type::getInt8Ty(ctx_);
+                for (size_t pi = 0; pi < inst.operands.size(); ++pi) {
+                  llvm::Value *fptr = builder_.CreateConstInBoundsGEP1_32(
+                      i8_ty, pay_ptr, var.payload_offsets[pi]);
+                  builder_.CreateStore(vals[inst.operands[pi]], fptr);
+                }
+              }
+              res = builder_.CreateLoad(ety, tmp);
+            }
+            break;
+          }
+          case IrOp::EnumTag: {
+            TypeId etid = fn.value_types[inst.operands[0]];
+            if (types_.info(etid).enum_payload_size == 0) {
+              res = vals[inst.operands[0]];
+            } else {
+              res = builder_.CreateExtractValue(vals[inst.operands[0]], 0);
+            }
+            break;
+          }
+          case IrOp::EnumPayload: {
+            TypeId etid = fn.value_types[inst.operands[0]];
+            const TypeInfo &eti = types_.info(etid);
+            uint32_t tag = inst.aux_index >> 16;
+            uint32_t fidx = inst.aux_index & 0xFFFFu;
+            llvm::StructType *ety = enum_tys_.at(etid);
+            llvm::IRBuilder<> eb(&lf->getEntryBlock(), lf->getEntryBlock().begin());
+            llvm::AllocaInst *tmp = eb.CreateAlloca(ety, nullptr, "enum.ext");
+            builder_.CreateStore(vals[inst.operands[0]], tmp);
+            llvm::Value *pay_ptr = builder_.CreateStructGEP(ety, tmp, 1);
+            llvm::Value *fptr = builder_.CreateConstInBoundsGEP1_32(
+                llvm::Type::getInt8Ty(ctx_), pay_ptr,
+                eti.variants[tag].payload_offsets[fidx]);
+            res = builder_.CreateLoad(lower_type(inst.type), fptr);
+            break;
+          }
           case IrOp::CallDirect:
           case IrOp::CallExtern: {
             llvm::Function *callee = funcs_.at(inst.callee_name);
@@ -646,6 +720,7 @@ class LlvmEmitter {
   llvm::FunctionCallee release_fn_;
   std::unordered_map<TypeId, llvm::StructType *> struct_tys_;
   std::unordered_map<TypeId, llvm::StructType *> class_tys_;
+  std::unordered_map<TypeId, llvm::StructType *> enum_tys_;
   std::unordered_map<TypeId, llvm::GlobalVariable *> class_descs_;
   std::unordered_map<std::string, llvm::Function *> funcs_;
 };

@@ -691,6 +691,100 @@ StmtId Parser::parse_for_stmt() {
   return mod_.add_stmt(std::move(s));
 }
 
+StmtId Parser::parse_switch_stmt() {
+  DepthGuard dg(*this);
+  if (!dg.ok) return kInvalidStmt;
+  SourceSpan start = advance().span(file_id_);  // switch
+  Stmt s;
+  s.kind = StmtKind::Switch;
+  s.span = start;
+  s.cond = parse_expr();
+  expect(TokenKind::LBrace, "'{'");
+  skip_semicolons();
+  while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
+    SwitchCase sc;
+    sc.span = peek().span(file_id_);
+    if (match(TokenKind::KwDefault)) {
+      sc.is_default = true;
+    } else if (match(TokenKind::KwCase)) {
+      if (match(TokenKind::Dot)) {
+        if (!check(TokenKind::Identifier)) {
+          diags_.error("P0014", peek().span(file_id_), "expected enum case name after '.'");
+          synchronize_stmt();
+          continue;
+        }
+        sc.variant_name = advance().symbol;
+      } else if (check(TokenKind::Minus) && peek(1).kind == TokenKind::IntLiteral) {
+        advance();
+        Token lit = advance();
+        sc.is_int_pattern = true;
+        sc.is_neg_int = true;
+        // parse decimal/hex integer value
+        std::string_view raw = sm_.slice(lit.span(file_id_));
+        sc.int_value = std::strtoull(std::string(raw).c_str(), nullptr, 0);
+      } else if (check(TokenKind::IntLiteral)) {
+        Token lit = advance();
+        sc.is_int_pattern = true;
+        std::string_view raw = sm_.slice(lit.span(file_id_));
+        sc.int_value = std::strtoull(std::string(raw).c_str(), nullptr, 0);
+      } else if (check(TokenKind::Identifier) && peek(1).kind == TokenKind::Dot) {
+        sc.enum_type_name = advance().symbol;
+        advance();  // '.'
+        if (!check(TokenKind::Identifier)) {
+          diags_.error("P0014", peek().span(file_id_), "expected enum case name after '.'");
+          synchronize_stmt();
+          continue;
+        }
+        sc.variant_name = advance().symbol;
+      } else {
+        diags_.error("P0014", peek().span(file_id_),
+                     "expected '.variant', 'Enum.variant', or integer literal in switch case");
+        synchronize_stmt();
+        continue;
+      }
+
+      if (!sc.is_int_pattern && match(TokenKind::LParen)) {
+        if (!check(TokenKind::RParen)) {
+          do {
+            match(TokenKind::KwLet);
+            if (!check(TokenKind::Identifier)) {
+              diags_.error("P0014", peek().span(file_id_),
+                           "expected binding identifier in enum case pattern");
+              break;
+            }
+            sc.bindings.push_back(advance().symbol);
+          } while (match(TokenKind::Comma));
+        }
+        expect(TokenKind::RParen, "')'");
+      }
+    } else {
+      diags_.error("P0014", peek().span(file_id_), "expected 'case' or 'default' in switch");
+      advance();
+      continue;
+    }
+
+    expect(TokenKind::Colon, "':'");
+    skip_semicolons();
+    while (!check(TokenKind::KwCase) && !check(TokenKind::KwDefault) &&
+           !check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
+      size_t before = pos_;
+      StmtId bs = parse_stmt();
+      if (bs != kInvalidStmt) {
+        sc.body.push_back(bs);
+      } else {
+        if (pos_ == before) advance();
+        synchronize_stmt();
+      }
+      skip_semicolons();
+    }
+    sc.span.end = peek().offset;
+    s.switch_cases.push_back(std::move(sc));
+  }
+  expect(TokenKind::RBrace, "'}'");
+  s.span.end = peek().offset;
+  return mod_.add_stmt(std::move(s));
+}
+
 StmtId Parser::parse_return_stmt() {
   SourceSpan start = advance().span(file_id_);  // return
   Stmt s;
@@ -714,6 +808,7 @@ StmtId Parser::parse_stmt() {
   if (check(TokenKind::KwIf)) return parse_if_stmt();
   if (check(TokenKind::KwWhile)) return parse_while_stmt();
   if (check(TokenKind::KwFor)) return parse_for_stmt();
+  if (check(TokenKind::KwSwitch)) return parse_switch_stmt();
   if (check(TokenKind::KwReturn)) return parse_return_stmt();
   if (check(TokenKind::KwBreak)) {
     Stmt s;

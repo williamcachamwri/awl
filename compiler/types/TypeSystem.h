@@ -49,6 +49,7 @@ struct EnumVariantInfo {
   SymbolId name = kInvalidSymbolId;
   uint32_t tag = 0;
   std::vector<TypeId> payload_types;
+  std::vector<uint32_t> payload_offsets;
 };
 
 struct TypeInfo {
@@ -59,8 +60,10 @@ struct TypeInfo {
   bool is_objc = false;
   uint32_t size = 0;
   uint32_t align = 1;
-  uint32_t instance_size = 0;   // Heap object size for Class (header + fields)
-  uint32_t instance_align = 8;  // Heap object alignment for Class
+  uint32_t instance_size = 0;      // Heap object size for Class (header + fields)
+  uint32_t instance_align = 8;     // Heap object alignment for Class
+  uint32_t enum_payload_size = 0;  // Max payload union bytes for Enum
+  uint32_t enum_payload_align = 1; // Max payload alignment for Enum
 
   TypeId inner = kInvalidTypeId;       // Optional<T>
   TypeId super_type = kInvalidTypeId;  // Class inheritance

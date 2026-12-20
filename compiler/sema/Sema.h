@@ -63,6 +63,7 @@ struct SemaResult {
   std::unordered_map<ExprId, ResolvedCall> calls;
   std::unordered_map<ExprId, uint32_t> member_field_idx;
   std::unordered_map<ExprId, uint32_t> enum_variant_tag;
+  std::unordered_map<StmtId, std::vector<uint32_t>> switch_case_tags;
 };
 
 class Sema {

@@ -373,6 +373,41 @@ class FuncOwnershipChecker {
         state = second_pass;
         break;
       }
+      case StmtKind::Switch: {
+        check_expr(s.cond, state, false);
+        TypeId subj_ty = sema_.expr_types[s.cond];
+        const TypeInfo &sti = types_.info(subj_ty);
+        auto tag_it = sema_.switch_case_tags.find(sid);
+        StateMap joined;
+        bool has_joined = false;
+        for (size_t ci = 0; ci < s.switch_cases.size(); ++ci) {
+          const SwitchCase &sc = s.switch_cases[ci];
+          StateMap case_state = state;
+          if (!sc.is_default && !sc.is_int_pattern && sti.kind == TypeKind::Enum &&
+              tag_it != sema_.switch_case_tags.end() && ci < tag_it->second.size()) {
+            uint32_t tag = tag_it->second[ci];
+            if (tag < sti.variants.size()) {
+              const auto &v = sti.variants[tag];
+              for (size_t bi = 0;
+                   bi < sc.bindings.size() && bi < v.payload_types.size(); ++bi) {
+                TypeId bt = v.payload_types[bi];
+                case_state[sc.bindings[bi]] =
+                    LocalInfo{bt, types_.is_noncopyable(bt), BindingState::Init,
+                              SourceSpan{}};
+              }
+            }
+          }
+          for (StmtId bs : sc.body) check_stmt(bs, case_state);
+          if (!has_joined) {
+            joined = std::move(case_state);
+            has_joined = true;
+          } else {
+            joined = join_states(joined, case_state);
+          }
+        }
+        if (has_joined) state = std::move(joined);
+        break;
+      }
       case StmtKind::Return: {
         if (s.value != kInvalidExpr) {
           TypeId ret_expr_ty = sema_.expr_types[s.value];
@@ -430,7 +465,8 @@ bool check_ownership(const ModuleAst &mod, const SemaResult &sema,
       if (it != sema.func_sigs.end()) {
         checker.check_func(d, it->second);
       }
-    } else if (d.kind == DeclKind::Struct || d.kind == DeclKind::Class) {
+    } else if (d.kind == DeclKind::Struct || d.kind == DeclKind::Class ||
+               d.kind == DeclKind::Enum) {
       for (DeclId mem_id : d.members) {
         const Decl &mem = mod.decls[mem_id];
         if (mem.kind == DeclKind::Func && mem.body != kInvalidStmt) {

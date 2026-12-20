@@ -172,4 +172,60 @@ AWL_TEST(sema_checks_for_in_ranges_and_rejects_escape_from_defer) {
   }
 }
 
+AWL_TEST(sema_payload_enums_and_exhaustive_switch) {
+  SourceManager sm;
+  StringInterner interner;
+  TypeRegistry types(interner);
+
+  {
+    DiagnosticEngine d;
+    run_sema(
+        "enum Shape {\n"
+        "  case empty\n"
+        "  case rect(Float64, Float64)\n"
+        "  case circle(Float64)\n"
+        "  func area() -> Float64 {\n"
+        "    switch self {\n"
+        "      case .empty: return 0.0\n"
+        "      case .rect(let w, let h): return w * h\n"
+        "      case .circle(let r): return 3.141592653589793 * r * r\n"
+        "    }\n"
+        "  }\n"
+        "}\n",
+        sm, interner, d, types);
+    AWL_CHECK(!d.has_errors());
+  }
+  {
+    // Non-exhaustive enum switch MUST be rejected with S0025
+    DiagnosticEngine d;
+    run_sema(
+        "enum Color { case red; case green; case blue }\n"
+        "func code(c: Color) -> Int {\n"
+        "  switch c {\n"
+        "    case .red: return 1\n"
+        "    case .green: return 2\n"
+        "  }\n"
+        "}\n",
+        sm, interner, d, types);
+    AWL_CHECK(d.has_errors());
+    AWL_CHECK(d.format_all(sm).find("S0025") != std::string::npos);
+  }
+  {
+    // Duplicate case MUST be rejected with S0026
+    DiagnosticEngine d;
+    run_sema(
+        "enum Color { case red; case blue }\n"
+        "func dup(c: Color) -> Int {\n"
+        "  switch c {\n"
+        "    case .red: return 1\n"
+        "    case .red: return 2\n"
+        "    case .blue: return 3\n"
+        "  }\n"
+        "}\n",
+        sm, interner, d, types);
+    AWL_CHECK(d.has_errors());
+    AWL_CHECK(d.format_all(sm).find("S0026") != std::string::npos);
+  }
+}
+
 int main() { return awl::test::run_all_tests(); }

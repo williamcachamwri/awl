@@ -242,6 +242,31 @@ void print_stmt(const ModuleAst &m, const StringInterner &in, StmtId id,
       }
       print_stmt(m, in, s.then_body, depth + 1, os);
       break;
+    case StmtKind::Switch:
+      os << "Switch ";
+      print_expr(m, in, s.cond, os);
+      os << "\n";
+      for (const SwitchCase &sc : s.switch_cases) {
+        indent(os, depth + 1);
+        if (sc.is_default) {
+          os << "Default:\n";
+        } else if (sc.is_int_pattern) {
+          os << "Case " << (sc.is_neg_int ? "-" : "") << sc.int_value << ":\n";
+        } else {
+          os << "Case ." << in.str(sc.variant_name);
+          if (!sc.bindings.empty()) {
+            os << "(";
+            for (size_t i = 0; i < sc.bindings.size(); ++i) {
+              if (i) os << ", ";
+              os << in.str(sc.bindings[i]);
+            }
+            os << ")";
+          }
+          os << ":\n";
+        }
+        for (StmtId bs : sc.body) print_stmt(m, in, bs, depth + 2, os);
+      }
+      break;
     case StmtKind::Return:
       os << "Return";
       if (s.value != kInvalidExpr) {

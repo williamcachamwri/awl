@@ -47,3 +47,10 @@ echo "PASS native class ARC, deinit, borrow, and move tests (-O0 and -O2)"
 "$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/defer_for_e2e.awl" -o "$TMP/defer_for_O2"
 "$TMP/defer_for_O2"
 echo "PASS native defer and for-in range loop tests (-O0 and -O2)"
+
+# 6. Native payload enums and exhaustive switch pattern matching (-O0 and -O2)
+"$AWLC" -O0 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/enum_switch_e2e.awl" -o "$TMP/enum_switch_O0"
+"$TMP/enum_switch_O0"
+"$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/enum_switch_e2e.awl" -o "$TMP/enum_switch_O2"
+"$TMP/enum_switch_O2"
+echo "PASS native payload enum and switch tests (-O0 and -O2)"

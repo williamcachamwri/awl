@@ -59,6 +59,9 @@ const char *op_name(IrOp op) {
     case IrOp::Release: return "release";
     case IrOp::StructInit: return "struct_init";
     case IrOp::StructExtract: return "struct_extract";
+    case IrOp::EnumInit: return "enum_init";
+    case IrOp::EnumTag: return "enum_tag";
+    case IrOp::EnumPayload: return "enum_payload";
     case IrOp::CallDirect: return "call_direct";
     case IrOp::CallExtern: return "call_extern";
     case IrOp::PrintInt: return "print_int";
@@ -109,6 +112,16 @@ class IrLowerer {
             }
           }
           out.functions.push_back(synthesize_class_deinit(ctid, d.span));
+        }
+      } else if (d.kind == DeclKind::Enum) {
+        auto it = sema_.named_types.find(d.name);
+        if (it != sema_.named_types.end()) {
+          out.enum_types.push_back(it->second);
+          for (DeclId mem_id : d.members) {
+            if (mod_.decls[mem_id].kind == DeclKind::Func) {
+              out.functions.push_back(lower_func(mem_id, mod_.decls[mem_id]));
+            }
+          }
         }
       } else if (d.kind == DeclKind::Func) {
         out.functions.push_back(lower_func(did, d));
@@ -1117,6 +1130,180 @@ class IrLowerer {
         cur_bb_ = exit_bb;
         break;
       }
+      case StmtKind::Switch: {
+        ValueId subj = lower_expr(s.cond);
+        flush_stmt_temps(s.span);
+        TypeId subj_ty = sema_.expr_types[s.cond];
+        const TypeInfo &sti = types_.info(subj_ty);
+        bool is_enum = (sti.kind == TypeKind::Enum);
+
+        ValueId disc = subj;
+        TypeId disc_ty = subj_ty;
+        if (is_enum) {
+          disc = fn_->new_value(types_.i32_ty());
+          IrInst et;
+          et.op = IrOp::EnumTag;
+          et.result = disc;
+          et.type = types_.i32_ty();
+          et.operands = {subj};
+          et.span = s.span;
+          emit(std::move(et));
+          disc_ty = types_.i32_ty();
+        }
+
+        const auto *case_tags = (is_enum && sema_.switch_case_tags.count(sid))
+                                    ? &sema_.switch_case_tags.at(sid)
+                                    : nullptr;
+
+        size_t ncases = s.switch_cases.size();
+        std::vector<BlockId> case_bbs(ncases, kInvalidBlock);
+        int default_idx = -1;
+        for (size_t ci = 0; ci < ncases; ++ci) {
+          if (s.switch_cases[ci].is_default) {
+            default_idx = static_cast<int>(ci);
+            case_bbs[ci] = fn_->new_block("sw_default");
+          } else {
+            case_bbs[ci] = fn_->new_block("sw_case_" + std::to_string(ci));
+          }
+        }
+        BlockId merge_bb = fn_->new_block("sw_merge");
+        BlockId fallback_bb = (default_idx >= 0) ? case_bbs[default_idx] : merge_bb;
+
+        // Emit tag/integer dispatch chain from current block.
+        std::vector<size_t> non_defaults;
+        for (size_t ci = 0; ci < ncases; ++ci) {
+          if (!s.switch_cases[ci].is_default) non_defaults.push_back(ci);
+        }
+        for (size_t idx = 0; idx < non_defaults.size(); ++idx) {
+          size_t ci = non_defaults[idx];
+          const SwitchCase &sc = s.switch_cases[ci];
+          uint64_t pat_val = 0;
+          if (is_enum) {
+            pat_val = (case_tags && ci < case_tags->size()) ? (*case_tags)[ci] : 0;
+          } else {
+            pat_val = sc.is_neg_int
+                          ? static_cast<uint64_t>(-static_cast<int64_t>(sc.int_value))
+                          : sc.int_value;
+          }
+          ValueId cv = fn_->new_value(disc_ty);
+          IrInst cinst;
+          cinst.op = IrOp::ConstInt;
+          cinst.result = cv;
+          cinst.type = disc_ty;
+          cinst.int_imm = pat_val;
+          cinst.span = sc.span;
+          emit(std::move(cinst));
+
+          ValueId eq = fn_->new_value(types_.bool_ty());
+          IrInst cmp;
+          cmp.op = IrOp::CmpEq;
+          cmp.result = eq;
+          cmp.type = types_.bool_ty();
+          cmp.operands = {disc, cv};
+          cmp.span = sc.span;
+          emit(std::move(cmp));
+
+          BlockId next_bb = (idx + 1 < non_defaults.size())
+                                ? fn_->new_block("sw_test_" + std::to_string(idx + 1))
+                                : fallback_bb;
+          IrInst cbr;
+          cbr.op = IrOp::CondBr;
+          cbr.type = types_.void_ty();
+          cbr.operands = {eq};
+          cbr.target_bb = case_bbs[ci];
+          cbr.else_bb = next_bb;
+          cbr.span = sc.span;
+          emit(std::move(cbr));
+
+          if (idx + 1 < non_defaults.size()) cur_bb_ = next_bb;
+        }
+        if (non_defaults.empty()) {
+          IrInst br;
+          br.op = IrOp::Br;
+          br.type = types_.void_ty();
+          br.target_bb = fallback_bb;
+          br.span = s.span;
+          emit(std::move(br));
+        }
+
+        bool any_reaches_merge = (default_idx < 0 && !is_enum);
+        for (size_t ci = 0; ci < ncases; ++ci) {
+          const SwitchCase &sc = s.switch_cases[ci];
+          cur_bb_ = case_bbs[ci];
+          push_scope();
+          if (is_enum && !sc.is_default && case_tags && ci < case_tags->size()) {
+            uint32_t tag = (*case_tags)[ci];
+            const auto &v = sti.variants[tag];
+            for (size_t bi = 0;
+                 bi < sc.bindings.size() && bi < v.payload_types.size(); ++bi) {
+              if (interner_.str(sc.bindings[bi]) == "_") continue;
+              TypeId bt = v.payload_types[bi];
+              ValueId pv = fn_->new_value(bt);
+              IrInst ep;
+              ep.op = IrOp::EnumPayload;
+              ep.result = pv;
+              ep.type = bt;
+              ep.aux_index = (tag << 16) | static_cast<uint32_t>(bi);
+              ep.operands = {subj};
+              ep.span = sc.span;
+              emit(std::move(ep));
+
+              ValueId slot = fn_->new_value(bt);
+              IrInst alloc;
+              alloc.op = IrOp::Alloca;
+              alloc.result = slot;
+              alloc.type = bt;
+              alloc.span = sc.span;
+              emit(std::move(alloc));
+
+              bool owned = is_arc(bt);
+              if (owned) emit_retain(pv, bt, sc.span);
+
+              IrInst st;
+              st.op = IrOp::Store;
+              st.type = bt;
+              st.operands = {slot, pv};
+              st.span = sc.span;
+              emit(std::move(st));
+
+              LocalSlot ls{slot, bt, false, owned};
+              scopes_.back().locals[sc.bindings[bi]] = ls;
+              if (owned) scopes_.back().owned_arc_slots.push_back(ls);
+            }
+          }
+          for (StmtId bs : sc.body) {
+            lower_stmt(bs);
+            if (cur_terminated()) break;
+          }
+          pop_scope(sc.span);
+          if (!cur_terminated()) {
+            any_reaches_merge = true;
+            IrInst br;
+            br.op = IrOp::Br;
+            br.type = types_.void_ty();
+            br.target_bb = merge_bb;
+            br.span = sc.span;
+            emit(std::move(br));
+          }
+        }
+
+        cur_bb_ = merge_bb;
+        if (!any_reaches_merge && default_idx >= 0) {
+          IrInst u;
+          u.op = IrOp::Unreachable;
+          u.type = types_.void_ty();
+          u.span = s.span;
+          emit(std::move(u));
+        } else if (!any_reaches_merge && is_enum) {
+          // Exhaustive enum switch where every case returned/branched away.
+          IrInst u;
+          u.op = IrOp::Unreachable;
+          u.type = types_.void_ty();
+          u.span = s.span;
+          emit(std::move(u));
+        }
+        break;
+      }
       case StmtKind::Break: {
         if (!loops_.empty()) {
           emit_scope_releases(loops_.back().scope_depth, s.span);
@@ -1384,6 +1571,25 @@ class IrLowerer {
       si.operands = std::move(vals);
       si.span = e.span;
       emit(std::move(si));
+      return r;
+    }
+    if (rc.kind == CallTargetKind::EnumVariant) {
+      std::vector<ValueId> vals;
+      const auto &v = types_.info(ty).variants[rc.variant_tag];
+      for (size_t i = 0; i < rc.ordered_args.size(); ++i) {
+        TypeId pty = v.payload_types[i];
+        vals.push_back(is_arc(pty) ? lower_owned_expr(rc.ordered_args[i], pty)
+                                   : lower_expr(rc.ordered_args[i]));
+      }
+      ValueId r = fn_->new_value(ty);
+      IrInst ei;
+      ei.op = IrOp::EnumInit;
+      ei.result = r;
+      ei.type = ty;
+      ei.aux_index = rc.variant_tag;
+      ei.operands = std::move(vals);
+      ei.span = e.span;
+      emit(std::move(ei));
       return r;
     }
     if (rc.kind == CallTargetKind::ClassCtor) {
@@ -1685,10 +1891,15 @@ class IrLowerer {
         if (eit != sema_.enum_variant_tag.end()) {
           ValueId r = fn_->new_value(ty);
           IrInst ci;
-          ci.op = IrOp::ConstInt;
+          if (types_.info(ty).enum_payload_size > 0) {
+            ci.op = IrOp::EnumInit;
+            ci.aux_index = eit->second;
+          } else {
+            ci.op = IrOp::ConstInt;
+            ci.int_imm = eit->second;
+          }
           ci.result = r;
           ci.type = ty;
-          ci.int_imm = eit->second;
           ci.span = e.span;
           emit(std::move(ci));
           return r;
@@ -1904,6 +2115,10 @@ void print_ir(const IrModule &ir, const TypeRegistry &types, std::ostream &os) {
         if (i.op == IrOp::StructExtract || i.op == IrOp::FieldPtr ||
             i.op == IrOp::ClassFieldPtr) {
           os << " field#" << i.aux_index;
+        } else if (i.op == IrOp::EnumInit) {
+          os << " tag#" << i.aux_index;
+        } else if (i.op == IrOp::EnumPayload) {
+          os << " tag#" << (i.aux_index >> 16) << " field#" << (i.aux_index & 0xFFFFu);
         }
         if (i.op == IrOp::Br) os << " bb" << i.target_bb;
         if (i.op == IrOp::CondBr) os << " ? bb" << i.target_bb << " : bb" << i.else_bb;

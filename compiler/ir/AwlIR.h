@@ -71,6 +71,9 @@ enum class IrOp : uint8_t {
 
   StructInit,
   StructExtract,
+  EnumInit,
+  EnumTag,
+  EnumPayload,
   CallDirect,
   CallExtern,
   PrintInt,
@@ -189,6 +192,7 @@ struct IrModule {
   std::vector<IrFunction> functions;
   std::vector<TypeId> struct_types;
   std::vector<TypeId> class_types;
+  std::vector<TypeId> enum_types;
 };
 
 IrModule lower_to_ir(const ModuleAst &mod, const SemaResult &sema,
