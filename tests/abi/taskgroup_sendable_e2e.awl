@@ -1,0 +1,60 @@
+extern func awl_debug_live_objects() -> Int64
+extern func awl_is_main_thread() -> Int32
+
+func live_count() -> Int64 {
+  unsafe {
+    return awl_debug_live_objects()
+  }
+}
+
+func is_main() -> Bool {
+  unsafe {
+    return awl_is_main_thread() != 0
+  }
+}
+
+// Immutable class with Sendable fields is Sendable.
+class ImmutableConfig {
+  let factor: Int64
+  let offset: Int64
+  init(factor: Int64, offset: Int64) {
+    self.factor = factor
+    self.offset = offset
+  }
+}
+
+async func run_concurrency_tests() -> Bool {
+  // 1. Off-main-thread execution via `await taskRun(...)` backed by Apple libdispatch
+  let cfg = ImmutableConfig(factor: 6, offset: 7)
+  let computed = await taskRun({ () -> Int64 in
+    let off_main = !is_main()
+    if !off_main { return -1 }
+    return cfg.factor * cfg.offset
+  })
+  if computed != 42 { return false }
+
+  // 2. Structured ARC TaskGroup with concurrent closures + cancellation flag
+  let group = TaskGroup()
+  if group.isCancelled { return false }
+
+  var k: Int64 = 10
+  for i in 1...4 {
+    let step = i * k
+    group.add({ () -> Void in
+      let _ = step + cfg.factor
+    })
+  }
+  group.waitAll()
+  group.cancel()
+  if !group.isCancelled { return false }
+  return true
+}
+
+async func main() -> Int32 {
+  let base = live_count()
+  if !is_main() { return 1 }
+  let res = await run_concurrency_tests()
+  if !res { return 2 }
+  if live_count() != base { return 3 }
+  return 0
+}

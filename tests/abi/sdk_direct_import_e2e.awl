@@ -1,0 +1,19 @@
+// Zero manual `extern` declarations: CACurrentMediaTime() and
+// CFAbsoluteTimeGetCurrent() are imported directly from the active Apple SDK
+// via libclang (--import-sdk-decls).
+import QuartzCore
+import CoreFoundation
+
+func main() -> Int32 {
+  var t1: Float64 = 0.0
+  var t2: Float64 = 0.0
+  var abs_t: Float64 = 0.0
+  unsafe {
+    t1 = CACurrentMediaTime()
+    t2 = CACurrentMediaTime()
+    abs_t = CFAbsoluteTimeGetCurrent()
+  }
+  if t1 <= 0.0 || t2 < t1 { return 1 }
+  if abs_t <= 0.0 { return 2 }
+  return 0
+}

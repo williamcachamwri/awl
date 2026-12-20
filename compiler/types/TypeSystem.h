@@ -30,6 +30,7 @@ enum class TypeKind : uint8_t {
   String,
   RawPtr,
   ObjCId,
+  TaskGroup,
   Struct,
   Class,
   Enum,
@@ -107,6 +108,7 @@ class TypeRegistry {
   TypeId string_ty() const { return string_ty_; }
   TypeId raw_ptr_ty() const { return raw_ptr_ty_; }
   TypeId objc_id_ty() const { return objc_id_ty_; }
+  TypeId task_group_ty() const { return task_group_ty_; }
 
   TypeId lookup_builtin(SymbolId name) const;
   TypeId intern_optional(TypeId inner);
@@ -127,6 +129,7 @@ class TypeRegistry {
   bool is_niche_optional(TypeId id) const;
   bool is_noncopyable(TypeId id) const;
   bool is_subclass_of(TypeId sub, TypeId super) const;
+  bool is_sendable(TypeId id, uint32_t depth = 0) const;
   uint32_t int_bit_width(TypeId id) const;
   bool fits_int_literal(TypeId id, uint64_t val, bool negated) const;
   std::string format_type(TypeId id) const;
@@ -159,6 +162,7 @@ class TypeRegistry {
   TypeId string_ty_ = 0;
   TypeId raw_ptr_ty_ = 0;
   TypeId objc_id_ty_ = 0;
+  TypeId task_group_ty_ = 0;
 };
 
 }  // namespace awl

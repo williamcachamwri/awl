@@ -3,7 +3,9 @@
 #include <clang-c/Index.h>
 
 #include <filesystem>
+#include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace awl {
 
@@ -14,6 +16,34 @@ std::string cx_to_string(CXString s) {
   std::string out = cstr ? cstr : "";
   clang_disposeString(s);
   return out;
+}
+
+std::string map_cxtype_to_awl(CXType ty) {
+  CXType canon = clang_getCanonicalType(ty);
+  switch (canon.kind) {
+    case CXType_Void: return "Void";
+    case CXType_Bool: return "Bool";
+    case CXType_Char_S:
+    case CXType_SChar: return "Int8";
+    case CXType_Char_U:
+    case CXType_UChar: return "UInt8";
+    case CXType_Short: return "Int16";
+    case CXType_UShort: return "UInt16";
+    case CXType_Int: return "Int32";
+    case CXType_UInt: return "UInt32";
+    case CXType_Long:
+    case CXType_LongLong: return "Int64";
+    case CXType_ULong:
+    case CXType_ULongLong: return "UInt64";
+    case CXType_Float: return "Float32";
+    case CXType_Double: return "Float64";
+    case CXType_ObjCId:
+    case CXType_ObjCClass:
+    case CXType_ObjCObjectPointer: return "ObjCObject";
+    case CXType_Pointer:
+    case CXType_ObjCSel: return "RawPointer";
+    default: return "";
+  }
 }
 
 struct VisitorCtx {
@@ -104,12 +134,22 @@ CXChildVisitResult visit_top_level(CXCursor cursor, CXCursor /*parent*/,
     if (!name.empty()) {
       ImportedCFunction fn;
       fn.name = std::move(name);
-      fn.return_type = cx_to_string(clang_getTypeSpelling(clang_getCursorResultType(cursor)));
+      CXType fn_ty = clang_getCursorType(cursor);
+      fn.is_variadic = (clang_isFunctionTypeVariadic(fn_ty) != 0);
+      CXType ret_ty = clang_getCursorResultType(cursor);
+      fn.return_type = cx_to_string(clang_getTypeSpelling(ret_ty));
+      fn.awl_return_type = map_cxtype_to_awl(ret_ty);
+      bool compat = !fn.is_variadic && !fn.awl_return_type.empty();
       int nargs = clang_Cursor_getNumArguments(cursor);
       for (int i = 0; i < nargs; ++i) {
         CXCursor arg = clang_Cursor_getArgument(cursor, static_cast<unsigned>(i));
-        fn.param_types.push_back(cx_to_string(clang_getTypeSpelling(clang_getCursorType(arg))));
+        CXType arg_ty = clang_getCursorType(arg);
+        fn.param_types.push_back(cx_to_string(clang_getTypeSpelling(arg_ty)));
+        std::string mapped = map_cxtype_to_awl(arg_ty);
+        if (mapped.empty()) compat = false;
+        fn.awl_param_types.push_back(std::move(mapped));
       }
+      fn.awl_compatible = compat;
       ctx->result->c_functions.push_back(std::move(fn));
     }
   }
@@ -208,6 +248,43 @@ SdkImportResult import_apple_framework(const std::string &sdk_path,
   }
   std::string code = "#import <" + framework_name + "/" + framework_name + ".h>\n";
   return import_apple_sdk_header(sdk_path, code, target_triple);
+}
+
+std::string synthesize_awl_sdk_decls(
+    const SdkImportResult &imported,
+    const std::unordered_set<std::string> &referenced_names,
+    const std::unordered_set<std::string> &already_declared) {
+  std::ostringstream os;
+  std::unordered_set<std::string> emitted_types;
+  std::unordered_set<std::string> emitted_funcs;
+
+  for (const ImportedObjCClass &cls : imported.objc_classes) {
+    if (cls.name.empty() || !referenced_names.count(cls.name) ||
+        already_declared.count(cls.name) || emitted_types.count(cls.name)) {
+      continue;
+    }
+    emitted_types.insert(cls.name);
+    os << "typealias " << cls.name << " = ObjCObject\n";
+  }
+
+  for (const ImportedCFunction &fn : imported.c_functions) {
+    if (!fn.awl_compatible || fn.name.empty() || !referenced_names.count(fn.name) ||
+        already_declared.count(fn.name) || emitted_funcs.count(fn.name)) {
+      continue;
+    }
+    emitted_funcs.insert(fn.name);
+    os << "extern func " << fn.name << "(";
+    for (size_t i = 0; i < fn.awl_param_types.size(); ++i) {
+      if (i) os << ", ";
+      os << "_ a" << i << ": " << fn.awl_param_types[i];
+    }
+    os << ")";
+    if (fn.awl_return_type != "Void") {
+      os << " -> " << fn.awl_return_type;
+    }
+    os << ";\n";
+  }
+  return os.str();
 }
 
 }  // namespace awl

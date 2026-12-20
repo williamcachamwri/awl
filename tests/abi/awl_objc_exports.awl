@@ -55,13 +55,26 @@ func runObjCInteropChecks() -> Int64 {
 }
 
 // Statically exported @objc class emitted into __DATA,__objc_classlist
-// using Apple's ARM64 Non-Fragile ABI v2 metadata (zero runtime glue).
+// using Apple's ARM64 Non-Fragile ABI v2 metadata (methods + stored ivars).
 @objc
 class AwlStaticBridge: NSObject {
+  var counter: Int64
+  var scale: Float64
+
   func tripleValue(x: Int64) -> Int64 {
     return x * 3
   }
   func addPair(a: Int64, b: Int64) -> Int64 {
     return a + b
+  }
+  func incrementBy(delta: Int64) -> Int64 {
+    self.counter += delta
+    return self.counter
+  }
+  func setScale(s: Float64) {
+    self.scale = s
+  }
+  func scaledCount() -> Float64 {
+    return Float64(self.counter) * self.scale
   }
 }

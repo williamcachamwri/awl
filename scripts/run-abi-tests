@@ -262,3 +262,31 @@ if "$AWLC" --typecheck "$TMP/bad_override.awl" >"$TMP/bad_ov.log" 2>&1; then
 fi
 grep -q "S0035" "$TMP/bad_ov.log"
 echo "PASS class inheritance, vtable dispatch, super, final devirtualization, and S0035 (-O0 and -O2)"
+
+# 22. Direct Apple SDK declaration injection (--import-sdk-decls, zero manual externs)
+"$AWLC" -O2 --import-sdk-decls --runtime-lib "$RT" \
+  "$REPO_ROOT/tests/abi/sdk_direct_import_e2e.awl" -o "$TMP/sdk_direct"
+"$TMP/sdk_direct"
+echo "PASS direct Apple SDK libclang declaration injection (QuartzCore + CoreFoundation)"
+
+# 23. Native ARC TaskGroup, off-main-thread await taskRun, and Sendable S0036 rejection (-O0 and -O2)
+"$AWLC" -O0 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/taskgroup_sendable_e2e.awl" -o "$TMP/tg_O0"
+"$TMP/tg_O0"
+"$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/taskgroup_sendable_e2e.awl" -o "$TMP/tg_O2"
+"$TMP/tg_O2"
+cat > "$TMP/bad_sendable.awl" << 'EOF'
+class MutableState { var n: Int64; init(n: Int64) { self.n = n } }
+func main() -> Int32 {
+  let g = TaskGroup()
+  let st = MutableState(n: 1)
+  g.add({ () -> Void in let _ = st.n })
+  g.waitAll()
+  return 0
+}
+EOF
+if "$AWLC" --typecheck "$TMP/bad_sendable.awl" >"$TMP/bad_send.log" 2>&1; then
+  echo "ERROR: awlc accepted non-Sendable capture across TaskGroup boundary" >&2
+  exit 1
+fi
+grep -q "S0036" "$TMP/bad_send.log"
+echo "PASS native ARC TaskGroup, libdispatch taskRun, and Sendable S0036 rejection (-O0 and -O2)"

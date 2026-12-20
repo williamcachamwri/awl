@@ -56,6 +56,9 @@ class LlvmEmitter {
     build_enum_types();
     declare_functions();
     build_class_descriptors();
+    if (!ir_.objc_classes.empty()) {
+      predeclare_objc_ivars();
+    }
     for (const IrFunction &fn : ir_.functions) {
       if (!fn.is_extern) {
         if (!emit_function(fn)) return false;
@@ -164,6 +167,7 @@ class LlvmEmitter {
       case TypeKind::ObjCId:
       case TypeKind::Class:
       case TypeKind::Array:
+      case TypeKind::TaskGroup:
         res = dib_->createPointerType(nullptr, 64);
         break;
       default: {
@@ -195,7 +199,8 @@ class LlvmEmitter {
       case TypeKind::RawPtr:
       case TypeKind::ObjCId:
       case TypeKind::Class:
-      case TypeKind::Array: return llvm::PointerType::getUnqual(ctx_);
+      case TypeKind::Array:
+      case TypeKind::TaskGroup: return llvm::PointerType::getUnqual(ctx_);
       case TypeKind::Optional:
         if (types_.is_niche_optional(tid)) {
           return llvm::PointerType::getUnqual(ctx_);
@@ -292,6 +297,19 @@ class LlvmEmitter {
     str_eq_fn_ = mod_.getOrInsertFunction(
         "awl_str_eq",
         llvm::FunctionType::get(i32_ty, {ptr_ty, i64_ty, ptr_ty, i64_ty}, false));
+    tg_new_fn_ = mod_.getOrInsertFunction(
+        "awl_arc_task_group_new", llvm::FunctionType::get(ptr_ty, false));
+    tg_add_fn_ = mod_.getOrInsertFunction(
+        "awl_arc_task_group_add_closure",
+        llvm::FunctionType::get(void_ty, {ptr_ty, ptr_ty, ptr_ty}, false));
+    tg_wait_fn_ = mod_.getOrInsertFunction(
+        "awl_arc_task_group_wait_all", llvm::FunctionType::get(void_ty, {ptr_ty}, false));
+    tg_cancel_fn_ = mod_.getOrInsertFunction(
+        "awl_arc_task_group_cancel", llvm::FunctionType::get(void_ty, {ptr_ty}, false));
+    tg_is_cancelled_fn_ = mod_.getOrInsertFunction(
+        "awl_arc_task_group_is_cancelled", llvm::FunctionType::get(i32_ty, {ptr_ty}, false));
+    task_run_i64_fn_ = mod_.getOrInsertFunction(
+        "awl_async_run_i64", llvm::FunctionType::get(i64_ty, {ptr_ty, ptr_ty}, false));
   }
 
   void build_struct_types() {
@@ -445,6 +463,35 @@ class LlvmEmitter {
     }
   }
 
+  static uint64_t ivar_key(TypeId cls_tid, uint32_t field_idx) {
+    return (static_cast<uint64_t>(cls_tid) << 32) | static_cast<uint64_t>(field_idx);
+  }
+
+  static uint32_t log2_align(uint32_t a) {
+    uint32_t r = 0;
+    while (a > 1u) {
+      a >>= 1u;
+      ++r;
+    }
+    return r;
+  }
+
+  void predeclare_objc_ivars() {
+    llvm::Type *i32_ty = llvm::Type::getInt32Ty(ctx_);
+    for (const ObjcExportedClass &oc : ir_.objc_classes) {
+      for (uint32_t idx = 0; idx < oc.ivars.size(); ++idx) {
+        const ObjcExportedIvar &iv = oc.ivars[idx];
+        auto *gv = new llvm::GlobalVariable(
+            mod_, i32_ty, /*isConstant=*/false, llvm::GlobalValue::ExternalLinkage,
+            llvm::ConstantInt::get(i32_ty, iv.offset),
+            "OBJC_IVAR_$_" + oc.name + "." + iv.name);
+        gv->setSection("__DATA, __objc_ivar");
+        gv->setAlignment(llvm::Align(4));
+        objc_ivar_globals_[ivar_key(oc.class_type, idx)] = gv;
+      }
+    }
+  }
+
   void emit_objc_class_metadata() {
     llvm::Type *i32_ty = llvm::Type::getInt32Ty(ctx_);
     llvm::Type *ptr_ty = llvm::PointerType::getUnqual(ctx_);
@@ -460,6 +507,8 @@ class LlvmEmitter {
         "struct._class_ro_t");
     llvm::StructType *objc_method_t = llvm::StructType::create(
         ctx_, {ptr_ty, ptr_ty, ptr_ty}, "struct._objc_method");
+    llvm::StructType *objc_ivar_t = llvm::StructType::create(
+        ctx_, {ptr_ty, ptr_ty, ptr_ty, i32_ty, i32_ty}, "struct._ivar_t");
 
     auto *empty_cache = new llvm::GlobalVariable(
         mod_, ptr_ty, false, llvm::GlobalValue::ExternalLinkage, nullptr,
@@ -586,12 +635,53 @@ class LlvmEmitter {
       meta_gv->setSection("__DATA, __objc_data");
       meta_gv->setAlignment(llvm::Align(8));
 
-      // Class RO (RO_IS_ARC = 128, start=8, size=8)
+      // Build _OBJC_$_INSTANCE_VARIABLES_<Class> for stored @objc ivars.
+      llvm::Constant *ivars_ptr = null_ptr;
+      if (!oc.ivars.empty()) {
+        std::vector<llvm::Constant *> ivar_entries;
+        ivar_entries.reserve(oc.ivars.size());
+        for (uint32_t idx = 0; idx < oc.ivars.size(); ++idx) {
+          const ObjcExportedIvar &iv = oc.ivars[idx];
+          llvm::GlobalVariable *ivar_off_gv =
+              objc_ivar_globals_.at(ivar_key(oc.class_type, idx));
+          used_globals.push_back(ivar_off_gv);
+          llvm::GlobalVariable *iname_gv = make_objc_cstr(
+              iv.name, "__TEXT,__objc_methname,cstring_literals",
+              "OBJC_IVAR_NAME_" + oc.name + "_" + iv.name, used_globals);
+          llvm::GlobalVariable *itype_gv = make_objc_cstr(
+              iv.type_encoding, "__TEXT,__objc_methtype,cstring_literals",
+              "OBJC_IVAR_TYPE_" + oc.name + "_" + iv.name, used_globals);
+          ivar_entries.push_back(llvm::ConstantStruct::get(
+              objc_ivar_t,
+              {ivar_off_gv, iname_gv, itype_gv,
+               llvm::ConstantInt::get(i32_ty, log2_align(iv.align)),
+               llvm::ConstantInt::get(i32_ty, iv.size)}));
+        }
+        llvm::ArrayType *iarr_ty =
+            llvm::ArrayType::get(objc_ivar_t, ivar_entries.size());
+        llvm::StructType *ilist_ty =
+            llvm::StructType::get(ctx_, {i32_ty, i32_ty, iarr_ty});
+        llvm::Constant *ilist_init = llvm::ConstantStruct::get(
+            ilist_ty,
+            {llvm::ConstantInt::get(i32_ty, 32),
+             llvm::ConstantInt::get(i32_ty, static_cast<uint32_t>(ivar_entries.size())),
+             llvm::ConstantArray::get(iarr_ty, ivar_entries)});
+        auto *ilist_gv = new llvm::GlobalVariable(
+            mod_, ilist_ty, false, llvm::GlobalValue::InternalLinkage, ilist_init,
+            "_OBJC_$_INSTANCE_VARIABLES_" + oc.name);
+        ilist_gv->setSection("__DATA, __objc_const");
+        ilist_gv->setAlignment(llvm::Align(8));
+        used_globals.push_back(ilist_gv);
+        ivars_ptr = ilist_gv;
+      }
+
+      // Class RO (RO_IS_ARC = 128, start=8, size=instance_size, ivars=slot 7)
       llvm::Constant *cls_ro_init = llvm::ConstantStruct::get(
           class_ro_t,
-          {llvm::ConstantInt::get(i32_ty, 128), llvm::ConstantInt::get(i32_ty, 8),
-           llvm::ConstantInt::get(i32_ty, 8), null_ptr, cname_gv, methods_ptr,
-           null_ptr, null_ptr, null_ptr, null_ptr});
+          {llvm::ConstantInt::get(i32_ty, 128),
+           llvm::ConstantInt::get(i32_ty, oc.instance_start),
+           llvm::ConstantInt::get(i32_ty, oc.instance_size), null_ptr, cname_gv,
+           methods_ptr, null_ptr, ivars_ptr, null_ptr, null_ptr});
       auto *cls_ro = new llvm::GlobalVariable(
           mod_, class_ro_t, false, llvm::GlobalValue::InternalLinkage, cls_ro_init,
           "_OBJC_CLASS_RO_$_" + oc.name);
@@ -886,6 +976,18 @@ class LlvmEmitter {
             break;
           case IrOp::ClassFieldPtr: {
             TypeId base_ty = fn.value_types[inst.operands[0]];
+            if (types_.info(base_ty).is_objc) {
+              auto iv_it = objc_ivar_globals_.find(ivar_key(base_ty, inst.aux_index));
+              if (iv_it != objc_ivar_globals_.end()) {
+                llvm::Value *off32 = builder_.CreateLoad(
+                    llvm::Type::getInt32Ty(ctx_), iv_it->second);
+                llvm::Value *off64 = builder_.CreateSExt(
+                    off32, llvm::Type::getInt64Ty(ctx_));
+                res = builder_.CreateInBoundsGEP(
+                    llvm::Type::getInt8Ty(ctx_), vals[inst.operands[0]], off64);
+                break;
+              }
+            }
             res = builder_.CreateStructGEP(class_tys_.at(base_ty),
                                            vals[inst.operands[0]],
                                            inst.aux_index + 1);
@@ -1298,6 +1400,36 @@ class LlvmEmitter {
             res = builder_.CreateLoad(ety, tmp);
             break;
           }
+          case IrOp::TaskGroupNew:
+            res = builder_.CreateCall(tg_new_fn_);
+            break;
+          case IrOp::TaskGroupAdd: {
+            llvm::Value *clos = vals[inst.operands[1]];
+            llvm::Value *fn_p = builder_.CreateExtractValue(clos, 0);
+            llvm::Value *env_p = builder_.CreateExtractValue(clos, 1);
+            builder_.CreateCall(tg_add_fn_, {vals[inst.operands[0]], fn_p, env_p});
+            break;
+          }
+          case IrOp::TaskGroupWait:
+            builder_.CreateCall(tg_wait_fn_, {vals[inst.operands[0]]});
+            break;
+          case IrOp::TaskGroupCancel:
+            builder_.CreateCall(tg_cancel_fn_, {vals[inst.operands[0]]});
+            break;
+          case IrOp::TaskGroupIsCancelled: {
+            llvm::Value *c32 =
+                builder_.CreateCall(tg_is_cancelled_fn_, {vals[inst.operands[0]]});
+            res = builder_.CreateICmpNE(
+                c32, llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 0));
+            break;
+          }
+          case IrOp::TaskRun: {
+            llvm::Value *clos = vals[inst.operands[0]];
+            llvm::Value *fn_p = builder_.CreateExtractValue(clos, 0);
+            llvm::Value *env_p = builder_.CreateExtractValue(clos, 1);
+            res = builder_.CreateCall(task_run_i64_fn_, {fn_p, env_p});
+            break;
+          }
           case IrOp::AssertCheck: {
             llvm::BasicBlock *trap_bb = llvm::BasicBlock::Create(ctx_, "assert.fail", lf);
             llvm::BasicBlock *ok_bb = llvm::BasicBlock::Create(ctx_, "assert.ok", lf);
@@ -1456,10 +1588,17 @@ class LlvmEmitter {
   llvm::FunctionCallee str_from_f64_fn_;
   llvm::FunctionCallee str_from_bool_fn_;
   llvm::FunctionCallee str_eq_fn_;
+  llvm::FunctionCallee tg_new_fn_;
+  llvm::FunctionCallee tg_add_fn_;
+  llvm::FunctionCallee tg_wait_fn_;
+  llvm::FunctionCallee tg_cancel_fn_;
+  llvm::FunctionCallee tg_is_cancelled_fn_;
+  llvm::FunctionCallee task_run_i64_fn_;
   std::unordered_map<TypeId, llvm::StructType *> struct_tys_;
   std::unordered_map<TypeId, llvm::StructType *> class_tys_;
   std::unordered_map<TypeId, llvm::StructType *> enum_tys_;
   std::unordered_map<TypeId, llvm::GlobalVariable *> class_descs_;
+  std::unordered_map<uint64_t, llvm::GlobalVariable *> objc_ivar_globals_;
   std::unordered_map<std::string, llvm::StructType *> throw_ret_tys_;
   std::unordered_map<std::string, llvm::Function *> funcs_;
 };

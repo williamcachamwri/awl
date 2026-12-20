@@ -96,6 +96,12 @@ enum class IrOp : uint8_t {
   ArrayPush,
   ArrayElemPtr,
   ArrayPop,
+  TaskGroupNew,
+  TaskGroupAdd,
+  TaskGroupWait,
+  TaskGroupCancel,
+  TaskGroupIsCancelled,
+  TaskRun,
 
   ContractReq,
   ContractEns,
@@ -149,6 +155,12 @@ inline bool has_side_effects(IrOp op) {
     case IrOp::ArrayPush:
     case IrOp::ArrayElemPtr:
     case IrOp::ArrayPop:
+    case IrOp::TaskGroupNew:
+    case IrOp::TaskGroupAdd:
+    case IrOp::TaskGroupWait:
+    case IrOp::TaskGroupCancel:
+    case IrOp::TaskGroupIsCancelled:
+    case IrOp::TaskRun:
     case IrOp::StrConcat:
     case IrOp::StrFromVal:
     case IrOp::ContractReq:
@@ -229,9 +241,21 @@ struct ObjcExportedMethod {
   TypeId return_type = kInvalidTypeId;
 };
 
+struct ObjcExportedIvar {
+  std::string name;
+  std::string type_encoding;
+  uint32_t offset = 8;
+  uint32_t size = 8;
+  uint32_t align = 8;
+};
+
 struct ObjcExportedClass {
+  TypeId class_type = kInvalidTypeId;
   std::string name;
   std::string superclass;
+  uint32_t instance_start = 8;
+  uint32_t instance_size = 8;
+  std::vector<ObjcExportedIvar> ivars;
   std::vector<ObjcExportedMethod> methods;
 };
 

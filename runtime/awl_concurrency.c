@@ -1,4 +1,5 @@
 #include "awl_concurrency.h"
+#include "awl_runtime.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -149,4 +150,115 @@ void awl_dispatch_async_main(void (*fn)(void *), void *ctx) {
 #else
   fn(ctx);
 #endif
+}
+
+// ---- ARC-Managed Native Awl TaskGroup & Closure Dispatch --------------------
+
+typedef struct AwlArcTaskGroup {
+  awl_object_header hdr;
+  AwlTaskGroup *inner;
+} AwlArcTaskGroup;
+
+static void awl_arc_task_group_deinit(void *raw) {
+  AwlArcTaskGroup *g = (AwlArcTaskGroup *)raw;
+  if (g && g->inner) {
+    awl_task_group_destroy(g->inner);
+    g->inner = NULL;
+  }
+}
+
+static const awl_type_descriptor kAwlTaskGroupDesc = {
+    "TaskGroup",
+    (uint32_t)sizeof(AwlArcTaskGroup),
+    (uint32_t)_Alignof(AwlArcTaskGroup),
+    awl_arc_task_group_deinit,
+    NULL,
+    NULL,
+};
+
+typedef struct AwlClosureTaskBox {
+  void (*fn)(void *env);
+  void *env;
+} AwlClosureTaskBox;
+
+static void awl_closure_task_adapter(void *ctx, AwlTaskGroup *group) {
+  (void)group;
+  AwlClosureTaskBox *box = (AwlClosureTaskBox *)ctx;
+  void (*fn)(void *) = box->fn;
+  void *env = box->env;
+  free(box);
+  if (fn) fn(env);
+  if (env) awl_release(env);
+}
+
+void *awl_arc_task_group_new(void) {
+  AwlArcTaskGroup *g = (AwlArcTaskGroup *)awl_alloc_object(&kAwlTaskGroupDesc);
+  g->inner = awl_task_group_create();
+  return g;
+}
+
+void awl_arc_task_group_add_closure(void *group, void (*fn)(void *env), void *env) {
+  if (!group || !fn) return;
+  AwlArcTaskGroup *g = (AwlArcTaskGroup *)group;
+  if (env) awl_retain(env);
+  AwlClosureTaskBox *box = (AwlClosureTaskBox *)malloc(sizeof(AwlClosureTaskBox));
+  if (!box) awl_trap_assert("out of memory allocating closure task");
+  box->fn = fn;
+  box->env = env;
+  awl_task_group_spawn(g->inner, awl_closure_task_adapter, box);
+}
+
+void awl_arc_task_group_wait_all(void *group) {
+  if (!group) return;
+  AwlArcTaskGroup *g = (AwlArcTaskGroup *)group;
+  awl_task_group_wait_all(g->inner);
+}
+
+void awl_arc_task_group_cancel(void *group) {
+  if (!group) return;
+  AwlArcTaskGroup *g = (AwlArcTaskGroup *)group;
+  awl_task_group_cancel(g->inner);
+}
+
+int32_t awl_arc_task_group_is_cancelled(const void *group) {
+  if (!group) return 0;
+  const AwlArcTaskGroup *g = (const AwlArcTaskGroup *)group;
+  return awl_task_group_is_cancelled(g->inner);
+}
+
+typedef struct AwlAsyncRunI64Ctx {
+  int64_t (*fn)(void *env);
+  void *env;
+  int64_t result;
+#if defined(__APPLE__)
+  dispatch_semaphore_t sem;
+#endif
+} AwlAsyncRunI64Ctx;
+
+static void awl_async_run_i64_worker(void *raw) {
+  AwlAsyncRunI64Ctx *c = (AwlAsyncRunI64Ctx *)raw;
+  c->result = c->fn ? c->fn(c->env) : 0;
+  if (c->env) awl_release(c->env);
+#if defined(__APPLE__)
+  dispatch_semaphore_signal(c->sem);
+#endif
+}
+
+int64_t awl_async_run_i64(int64_t (*fn)(void *env), void *env) {
+  if (!fn) return 0;
+  if (env) awl_retain(env);
+  AwlAsyncRunI64Ctx ctx;
+  ctx.fn = fn;
+  ctx.env = env;
+  ctx.result = 0;
+#if defined(__APPLE__)
+  ctx.sem = dispatch_semaphore_create(0);
+  dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                   &ctx, awl_async_run_i64_worker);
+  dispatch_semaphore_wait(ctx.sem, DISPATCH_TIME_FOREVER);
+  dispatch_release(ctx.sem);
+#else
+  awl_async_run_i64_worker(&ctx);
+#endif
+  return ctx.result;
 }

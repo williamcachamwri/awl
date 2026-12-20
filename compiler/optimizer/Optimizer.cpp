@@ -264,6 +264,9 @@ bool contract_arc_function(IrFunction &fn, const TypeRegistry &types,
             cur.op == IrOp::WeakStore || cur.op == IrOp::WeakLoad ||
             cur.op == IrOp::WeakDestroy || cur.op == IrOp::ArrayNew ||
             cur.op == IrOp::ArrayPush || cur.op == IrOp::ArrayPop ||
+            cur.op == IrOp::TaskGroupNew || cur.op == IrOp::TaskGroupAdd ||
+            cur.op == IrOp::TaskGroupWait || cur.op == IrOp::TaskGroupCancel ||
+            cur.op == IrOp::TaskRun ||
             (cur.op == IrOp::Store && types.is_awl_refcounted(cur.type))) {
           break;
         }

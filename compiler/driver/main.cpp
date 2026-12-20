@@ -13,6 +13,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "Ast.h"
@@ -58,6 +59,7 @@ struct CliOptions {
   unsigned jobs = 0;  // 0 = auto
   bool emit_debug_info = false;
   bool verify_sdk_imports = false;
+  bool import_sdk_decls = false;
   bool link_objc = false;
   OutputMode mode = OutputMode::Executable;
   bool show_version = false;
@@ -84,6 +86,7 @@ void print_usage(std::ostream &os) {
      << "  --sdk <path>               Apple SDK sysroot path\n"
      << "  --inspect-sdk <Framework>  Parse Apple SDK framework via libclang and print summary\n"
      << "  --verify-sdk-imports       Parse all imported Apple frameworks with libclang\n"
+     << "  --import-sdk-decls         Inject referenced C/ObjC declarations from imported Apple SDKs\n"
      << "  --runtime-lib <path>       Path to libawl_runtime.a\n"
      << "  --objc                     Link Awl Objective-C runtime bridge and Foundation\n"
      << "  -framework <Name>          Link Apple framework\n"
@@ -134,6 +137,8 @@ bool parse_args(int argc, char **argv, CliOptions &opts) {
       opts.inspect_sdk_framework = argv[++i];
     } else if (a == "--verify-sdk-imports") {
       opts.verify_sdk_imports = true;
+    } else if (a == "--import-sdk-decls") {
+      opts.import_sdk_decls = true;
     } else if (a == "--target" && i + 1 < argc) {
       opts.target_triple = argv[++i];
     } else if (a == "--runtime-lib" && i + 1 < argc) {
@@ -518,9 +523,30 @@ bool compile_buffer_to_object(const std::string &display_name,
 bool process_ast_imports(const awl::ModuleAst &ast,
                          const awl::StringInterner &interner,
                          CliOptions &opts,
-                         awl::DiagnosticEngine &diags) {
+                         awl::DiagnosticEngine &diags,
+                         std::string *synthesized_decls_out = nullptr) {
   std::string sdk = opts.sdk_path.empty() ? discover_sdk(opts.target_triple)
                                           : opts.sdk_path;
+  std::unordered_set<std::string> referenced;
+  std::unordered_set<std::string> already_declared;
+  if (opts.import_sdk_decls && synthesized_decls_out) {
+    for (const awl::Expr &e : ast.exprs) {
+      if (e.ident != awl::kInvalidSymbolId) {
+        referenced.insert(std::string(interner.str(e.ident)));
+      }
+    }
+    for (const awl::TypeRef &tr : ast.types) {
+      if (tr.name != awl::kInvalidSymbolId) {
+        referenced.insert(std::string(interner.str(tr.name)));
+      }
+    }
+    for (awl::DeclId did : ast.top_level) {
+      const awl::Decl &d = ast.decls[did];
+      if (d.name != awl::kInvalidSymbolId) {
+        already_declared.insert(std::string(interner.str(d.name)));
+      }
+    }
+  }
   for (awl::DeclId did : ast.top_level) {
     const awl::Decl &d = ast.decls[did];
     if (d.kind != awl::DeclKind::Import || d.module_path.empty()) continue;
@@ -535,13 +561,26 @@ bool process_ast_imports(const awl::ModuleAst &ast,
         opts.frameworks.end()) {
       opts.frameworks.push_back(fw);
     }
-    if (opts.verify_sdk_imports) {
+    if (opts.verify_sdk_imports || (opts.import_sdk_decls && synthesized_decls_out)) {
       awl::SdkImportResult r =
           awl::import_apple_framework(sdk, fw, opts.target_triple);
       if (!r.ok) {
         diags.error("F0002", d.span,
                     "failed importing Apple framework '" + fw + "': " + r.error);
         return false;
+      }
+      if (opts.import_sdk_decls && synthesized_decls_out) {
+        std::string decls =
+            awl::synthesize_awl_sdk_decls(r, referenced, already_declared);
+        if (!decls.empty()) {
+          *synthesized_decls_out += decls;
+          for (const auto &fn : r.c_functions) {
+            if (referenced.count(fn.name)) already_declared.insert(fn.name);
+          }
+          for (const auto &cls : r.objc_classes) {
+            if (referenced.count(cls.name)) already_declared.insert(cls.name);
+          }
+        }
       }
     }
   }
@@ -894,9 +933,39 @@ int main(int argc, char **argv) {
     diags.print_all(sm, std::cerr);
     return 1;
   }
-  if (!process_ast_imports(ast, interner, opts, diags)) {
+  std::string sdk_prelude;
+  if (!process_ast_imports(ast, interner, opts, diags, &sdk_prelude)) {
     diags.print_all(sm, std::cerr);
     return 1;
+  }
+
+  uint32_t single_debug_line_offset = 0;
+  awl::SourceManager combined_sm;
+  awl::SourceManager *active_sm = &sm;
+  if (!sdk_prelude.empty()) {
+    for (char c : sdk_prelude) {
+      if (c == '\n') ++single_debug_line_offset;
+    }
+    std::string merged = sdk_prelude + sm.get_file(*fid)->content;
+    awl::LoadError merr;
+    auto mfid = combined_sm.add_buffer(input_path, std::move(merged), &merr);
+    if (!mfid.has_value()) {
+      std::cerr << "awlc: error: " << merr.message << "\n";
+      return 1;
+    }
+    active_sm = &combined_sm;
+    awl::Lexer mlex(combined_sm, *mfid, interner, diags);
+    awl::LexResult mlr = mlex.lex_all();
+    if (diags.has_errors()) {
+      diags.print_all(combined_sm, std::cerr);
+      return 1;
+    }
+    awl::Parser mparser(combined_sm, *mfid, std::move(mlr), interner, diags);
+    ast = mparser.parse_module();
+    if (diags.has_errors()) {
+      diags.print_all(combined_sm, std::cerr);
+      return 1;
+    }
   }
 
   if (opts.mode == OutputMode::EmitAst) {
@@ -908,20 +977,20 @@ int main(int argc, char **argv) {
   awl::Sema sema(ast, interner, types, diags);
   awl::SemaResult sres = sema.analyze();
   if (diags.has_errors()) {
-    diags.print_all(sm, std::cerr);
+    diags.print_all(*active_sm, std::cerr);
     return 1;
   }
 
   if (!awl::check_ownership(ast, sres, interner, types, diags) ||
       diags.has_errors()) {
-    diags.print_all(sm, std::cerr);
+    diags.print_all(*active_sm, std::cerr);
     return 1;
   }
 
   awl::VerificationReport vrep =
       awl::verify_module_contracts(ast, sres, interner, types, diags);
   if (!vrep.all_proved() || diags.has_errors()) {
-    diags.print_all(sm, std::cerr);
+    diags.print_all(*active_sm, std::cerr);
     return 1;
   }
 
@@ -961,7 +1030,8 @@ int main(int argc, char **argv) {
   cg_opts.target_triple = opts.target_triple;
   cg_opts.opt_level = opts.opt_level;
   cg_opts.emit_debug_info = opts.emit_debug_info;
-  cg_opts.source_manager = &sm;
+  cg_opts.source_manager = active_sm;
+  cg_opts.debug_line_offset = single_debug_line_offset;
 
   if (opts.mode == OutputMode::EmitLlvm) {
     cg_opts.emit = awl::EmitKind::LlvmIr;

@@ -12,6 +12,7 @@
 #include "SourceManager.h"
 #include "TypeSystem.h"
 #include "awl_concurrency.h"
+#include "awl_runtime.h"
 
 namespace {
 
@@ -223,6 +224,48 @@ async func reload(ok: Bool) throws(LoadErr) -> Int64 {
 }
 )");
     expect(r.ok, "@MainActor async throws + try await composition must succeed");
+  }
+
+  // 6. Sendable check S0036: capturing a mutable class across taskRun/TaskGroup fails.
+  {
+    auto r = run_sema(R"(
+class MutableBox {
+  var value: Int64
+  init(value: Int64) { self.value = value }
+}
+async func bad_send() -> Int64 {
+  let box = MutableBox(value: 1)
+  return await taskRun({ () -> Int64 in return box.value })
+}
+)");
+    expect(!r.ok && r.diags_text.find("S0036") != std::string::npos,
+           "capturing mutable class in taskRun must fail with S0036");
+  }
+
+  // 7. ARC TaskGroup + awl_async_run_i64 runtime concurrency (TSan-verified).
+  {
+    static std::atomic<int64_t> g_bg_count{0};
+    g_bg_count.store(0, std::memory_order_relaxed);
+    void *grp = awl_arc_task_group_new();
+    for (int i = 0; i < 8; ++i) {
+      awl_arc_task_group_add_closure(
+          grp,
+          [](void *) {
+            g_bg_count.fetch_add(1, std::memory_order_relaxed);
+          },
+          nullptr);
+    }
+    awl_arc_task_group_wait_all(grp);
+    expect(g_bg_count.load(std::memory_order_acquire) == 8,
+           "ARC TaskGroup must execute all 8 closures before wait_all returns");
+    awl_release(grp);
+
+    int64_t v = awl_async_run_i64(
+        [](void *) -> int64_t {
+          return awl_is_main_thread() == 0 ? 777 : -1;
+        },
+        nullptr);
+    expect(v == 777, "awl_async_run_i64 must execute on background libdispatch thread");
   }
 }
 

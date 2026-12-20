@@ -31,6 +31,14 @@ void awl_task_group_destroy(AwlTaskGroup *group);
 void awl_dispatch_async_global(void (*fn)(void *), void *ctx);
 void awl_dispatch_async_main(void (*fn)(void *), void *ctx);
 
+// ARC-managed structured TaskGroup and closure-native concurrent dispatch.
+void *awl_arc_task_group_new(void);
+void awl_arc_task_group_add_closure(void *group, void (*fn)(void *env), void *env);
+void awl_arc_task_group_wait_all(void *group);
+void awl_arc_task_group_cancel(void *group);
+int32_t awl_arc_task_group_is_cancelled(const void *group);
+int64_t awl_async_run_i64(int64_t (*fn)(void *env), void *env);
+
 #ifdef __cplusplus
 }
 #endif

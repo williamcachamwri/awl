@@ -22,6 +22,7 @@ TypeRegistry::TypeRegistry(StringInterner &interner) : interner_(interner) {
   string_ty_ = add_builtin(TypeKind::String, "String", 16, 8);
   raw_ptr_ty_ = add_builtin(TypeKind::RawPtr, "RawPointer", 8, 8);
   objc_id_ty_ = add_builtin(TypeKind::ObjCId, "ObjCObject", 8, 8);
+  task_group_ty_ = add_builtin(TypeKind::TaskGroup, "TaskGroup", 8, 8);
 
   // ARM64 aliases: Int == Int64, UInt == UInt64
   builtins_[interner_.intern("Int")] = i64_ty_;
@@ -59,6 +60,7 @@ TypeId TypeRegistry::intern_optional(TypeId inner) {
   ti.is_noncopyable = inner_info.is_noncopyable;
   // Niche optimization: reference/pointer types use null as nil.
   if (inner_info.kind == TypeKind::Class || inner_info.kind == TypeKind::Array ||
+      inner_info.kind == TypeKind::TaskGroup ||
       inner_info.kind == TypeKind::ObjCId || inner_info.kind == TypeKind::RawPtr) {
     ti.size = 8;
     ti.align = 8;
@@ -188,12 +190,14 @@ bool TypeRegistry::is_float(TypeId id) const {
 bool TypeRegistry::is_refcounted(TypeId id) const {
   if (id >= types_.size()) return false;
   if (types_[id].kind == TypeKind::Class || types_[id].kind == TypeKind::Array ||
+      types_[id].kind == TypeKind::TaskGroup ||
       types_[id].kind == TypeKind::Function || types_[id].kind == TypeKind::ObjCId) {
     return true;
   }
   if (types_[id].kind == TypeKind::Optional && types_[id].inner < types_.size()) {
     TypeKind ik = types_[types_[id].inner].kind;
-    return ik == TypeKind::Class || ik == TypeKind::Array || ik == TypeKind::ObjCId;
+    return ik == TypeKind::Class || ik == TypeKind::Array ||
+           ik == TypeKind::TaskGroup || ik == TypeKind::ObjCId;
   }
   return false;
 }
@@ -201,12 +205,12 @@ bool TypeRegistry::is_refcounted(TypeId id) const {
 bool TypeRegistry::is_awl_refcounted(TypeId id) const {
   if (id >= types_.size()) return false;
   if (types_[id].kind == TypeKind::Class || types_[id].kind == TypeKind::Array ||
-      types_[id].kind == TypeKind::Function) {
+      types_[id].kind == TypeKind::TaskGroup || types_[id].kind == TypeKind::Function) {
     return true;
   }
   if (types_[id].kind == TypeKind::Optional && types_[id].inner < types_.size()) {
     TypeKind ik = types_[types_[id].inner].kind;
-    return ik == TypeKind::Class || ik == TypeKind::Array;
+    return ik == TypeKind::Class || ik == TypeKind::Array || ik == TypeKind::TaskGroup;
   }
   return false;
 }
@@ -216,7 +220,7 @@ bool TypeRegistry::is_niche_optional(TypeId id) const {
   if (types_[id].inner >= types_.size()) return false;
   TypeKind ik = types_[types_[id].inner].kind;
   return ik == TypeKind::Class || ik == TypeKind::Array ||
-         ik == TypeKind::ObjCId || ik == TypeKind::RawPtr;
+         ik == TypeKind::TaskGroup || ik == TypeKind::ObjCId || ik == TypeKind::RawPtr;
 }
 
 bool TypeRegistry::is_noncopyable(TypeId id) const {
@@ -234,6 +238,56 @@ bool TypeRegistry::is_subclass_of(TypeId sub, TypeId super) const {
   for (int steps = 0; steps < 64 && cur != kInvalidTypeId && cur < types_.size(); ++steps) {
     if (cur == super) return true;
     cur = types_[cur].super_type;
+  }
+  return false;
+}
+
+bool TypeRegistry::is_sendable(TypeId id, uint32_t depth) const {
+  if (id >= types_.size() || depth > 32) return false;
+  const TypeInfo &ti = types_[id];
+  switch (ti.kind) {
+    case TypeKind::Void:
+    case TypeKind::Bool:
+    case TypeKind::Int8:
+    case TypeKind::Int16:
+    case TypeKind::Int32:
+    case TypeKind::Int64:
+    case TypeKind::UInt8:
+    case TypeKind::UInt16:
+    case TypeKind::UInt32:
+    case TypeKind::UInt64:
+    case TypeKind::Float32:
+    case TypeKind::Float64:
+    case TypeKind::String:
+    case TypeKind::TaskGroup:
+      return true;
+    case TypeKind::Optional:
+      return is_sendable(ti.inner, depth + 1);
+    case TypeKind::Struct:
+    case TypeKind::Tuple:
+      for (const auto &f : ti.fields) {
+        if (!is_sendable(f.type, depth + 1)) return false;
+      }
+      return true;
+    case TypeKind::Enum:
+      for (const auto &v : ti.variants) {
+        for (TypeId pt : v.payload_types) {
+          if (!is_sendable(pt, depth + 1)) return false;
+        }
+      }
+      return true;
+    case TypeKind::Class:
+      // A reference type is Sendable only if it has no mutable fields and all fields are Sendable.
+      for (const auto &f : ti.fields) {
+        if (f.is_mutable || f.is_weak || !is_sendable(f.type, depth + 1)) return false;
+      }
+      return true;
+    case TypeKind::Array:
+    case TypeKind::RawPtr:
+    case TypeKind::ObjCId:
+    case TypeKind::Function:
+    case TypeKind::Error:
+      return false;
   }
   return false;
 }

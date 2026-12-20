@@ -84,6 +84,12 @@ const char *op_name(IrOp op) {
     case IrOp::ArrayPush: return "array_push";
     case IrOp::ArrayElemPtr: return "array_elem_ptr";
     case IrOp::ArrayPop: return "array_pop";
+    case IrOp::TaskGroupNew: return "task_group_new";
+    case IrOp::TaskGroupAdd: return "task_group_add";
+    case IrOp::TaskGroupWait: return "task_group_wait";
+    case IrOp::TaskGroupCancel: return "task_group_cancel";
+    case IrOp::TaskGroupIsCancelled: return "task_group_is_cancelled";
+    case IrOp::TaskRun: return "task_run";
     case IrOp::ContractReq: return "contract_req";
     case IrOp::ContractEns: return "contract_ens";
     case IrOp::AssertCheck: return "assert_check";
@@ -174,6 +180,7 @@ class IrLowerer {
             out.functions.push_back(synthesize_class_deinit(ctid, d.span));
             if (has_flag(d.flags, DeclFlags::ObjC)) {
               ObjcExportedClass oc;
+              oc.class_type = ctid;
               oc.name = std::string(interner_.str(d.name));
               oc.superclass = "NSObject";
               if (!d.supertypes.empty()) {
@@ -182,6 +189,26 @@ class IrLowerer {
                   oc.superclass = std::string(interner_.str(st.name));
                 }
               }
+              const TypeInfo &cti = types_.info(ctid);
+              uint32_t iv_off = 8;  // After NSObject 8-byte isa pointer
+              uint32_t iv_max_align = 8;
+              for (const FieldLayout &fl : cti.fields) {
+                const TypeInfo &fti = types_.info(fl.type);
+                uint32_t fa = std::max<uint32_t>(1u, fti.align);
+                uint32_t fs = std::max<uint32_t>(1u, fti.size);
+                iv_off = (iv_off + fa - 1u) / fa * fa;
+                ObjcExportedIvar iv;
+                iv.name = std::string(interner_.str(fl.name));
+                iv.type_encoding = objc_type_enc(types_, fl.type);
+                iv.offset = iv_off;
+                iv.size = fs;
+                iv.align = fa;
+                oc.ivars.push_back(std::move(iv));
+                iv_off += fs;
+                iv_max_align = std::max(iv_max_align, fa);
+              }
+              oc.instance_start = 8;
+              oc.instance_size = (iv_off + iv_max_align - 1u) / iv_max_align * iv_max_align;
               for (DeclId mem_id : d.members) {
                 const Decl &mem = mod_.decls[mem_id];
                 if (mem.kind != DeclKind::Func ||
@@ -2474,6 +2501,51 @@ class IrLowerer {
       emit(std::move(ap));
       return r;
     }
+    if (rc.kind == CallTargetKind::TaskGroupNew) {
+      ValueId r = fn_->new_value(types_.task_group_ty());
+      IrInst tg;
+      tg.op = IrOp::TaskGroupNew;
+      tg.result = r;
+      tg.type = types_.task_group_ty();
+      tg.span = e.span;
+      emit(std::move(tg));
+      return r;
+    }
+    if (rc.kind == CallTargetKind::TaskGroupAdd) {
+      ValueId g = lower_expr(rc.receiver);
+      ValueId clos = lower_expr(rc.ordered_args[0]);
+      IrInst tg;
+      tg.op = IrOp::TaskGroupAdd;
+      tg.type = types_.void_ty();
+      tg.operands = {g, clos};
+      tg.span = e.span;
+      emit(std::move(tg));
+      return kInvalidValue;
+    }
+    if (rc.kind == CallTargetKind::TaskGroupWait ||
+        rc.kind == CallTargetKind::TaskGroupCancel) {
+      ValueId g = lower_expr(rc.receiver);
+      IrInst tg;
+      tg.op = (rc.kind == CallTargetKind::TaskGroupWait) ? IrOp::TaskGroupWait
+                                                         : IrOp::TaskGroupCancel;
+      tg.type = types_.void_ty();
+      tg.operands = {g};
+      tg.span = e.span;
+      emit(std::move(tg));
+      return kInvalidValue;
+    }
+    if (rc.kind == CallTargetKind::TaskRun) {
+      ValueId clos = lower_expr(rc.ordered_args[0]);
+      ValueId r = fn_->new_value(types_.i64_ty());
+      IrInst tr;
+      tr.op = IrOp::TaskRun;
+      tr.result = r;
+      tr.type = types_.i64_ty();
+      tr.operands = {clos};
+      tr.span = e.span;
+      emit(std::move(tr));
+      return r;
+    }
     if (rc.kind == CallTargetKind::Indirect) {
       ValueId callee_v = lower_expr(rc.receiver);
       const TypeInfo &fti = types_.info(rc.target_type);
@@ -3124,6 +3196,18 @@ class IrLowerer {
             return eq;
           }
           return len;
+        }
+        if (types_.info(base_ty_pre).kind == TypeKind::TaskGroup) {
+          ValueId base = lower_expr(e.lhs);
+          ValueId res = fn_->new_value(types_.bool_ty());
+          IrInst ic;
+          ic.op = IrOp::TaskGroupIsCancelled;
+          ic.result = res;
+          ic.type = types_.bool_ty();
+          ic.operands = {base};
+          ic.span = e.span;
+          emit(std::move(ic));
+          return res;
         }
         auto fit = (*cur_member_field_idx_).find(eid);
         if (fit == (*cur_member_field_idx_).end()) return kInvalidValue;

@@ -27,6 +27,8 @@ Sema::Sema(const ModuleAst &mod, StringInterner &interner, TypeRegistry &types,
   sym_print_float_ = interner_.intern("printFloat");
   sym_print_str_ = interner_.intern("printStr");
   sym_cstr_ = interner_.intern("cstr");
+  sym_task_run_ = interner_.intern("taskRun");
+  sym_task_group_ = interner_.intern("TaskGroup");
   sym_self_type_ = interner_.intern("Self");
   sym_self_ = interner_.intern("self");
 }
@@ -2241,6 +2243,61 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
         return elem_ty;
       }
     }
+    if (types_.info(base_ty).kind == TypeKind::TaskGroup) {
+      std::string_view mname = interner_.str(callee.ident);
+      if (mname == "add") {
+        if (e.call_args.size() != 1) {
+          diags_.error("S0019", e.span, "TaskGroup.add expects 1 closure argument '() -> Void'");
+          return types_.error_ty();
+        }
+        TypeId fn_void = types_.intern_function({}, types_.void_ty());
+        ExprId arg_e = e.call_args[0].value;
+        check_expr(arg_e, fn_void);
+        auto cit = res_.closures.find(arg_e);
+        if (cit != res_.closures.end()) {
+          for (const auto &cap : cit->second.captures) {
+            if (!types_.is_sendable(cap.type)) {
+              diags_.error("S0036", e.span,
+                           "cannot capture non-Sendable type '" +
+                               types_.format_type(cap.type) + "' ('" +
+                               std::string(interner_.str(cap.name)) +
+                               "') across concurrent TaskGroup boundary");
+            }
+          }
+        }
+        ResolvedCall rc;
+        rc.kind = CallTargetKind::TaskGroupAdd;
+        rc.target_type = base_ty;
+        rc.receiver = callee.lhs;
+        rc.ordered_args.push_back(arg_e);
+        res_.calls[eid] = std::move(rc);
+        return types_.void_ty();
+      }
+      if (mname == "waitAll") {
+        if (!e.call_args.empty()) {
+          diags_.error("S0019", e.span, "TaskGroup.waitAll expects 0 arguments");
+          return types_.error_ty();
+        }
+        ResolvedCall rc;
+        rc.kind = CallTargetKind::TaskGroupWait;
+        rc.target_type = base_ty;
+        rc.receiver = callee.lhs;
+        res_.calls[eid] = std::move(rc);
+        return types_.void_ty();
+      }
+      if (mname == "cancel") {
+        if (!e.call_args.empty()) {
+          diags_.error("S0019", e.span, "TaskGroup.cancel expects 0 arguments");
+          return types_.error_ty();
+        }
+        ResolvedCall rc;
+        rc.kind = CallTargetKind::TaskGroupCancel;
+        rc.target_type = base_ty;
+        rc.receiver = callee.lhs;
+        res_.calls[eid] = std::move(rc);
+        return types_.void_ty();
+      }
+    }
     auto mit = res_.methods.find(base_ty);
     if (mit != res_.methods.end()) {
       auto fn_it = mit->second.find(callee.ident);
@@ -2342,6 +2399,56 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
     rc.ordered_args.push_back(e.call_args[0].value);
     res_.calls[eid] = std::move(rc);
     return inner_ty;
+  }
+
+  if (name == sym_task_group_) {
+    if (!e.call_args.empty()) {
+      diags_.error("S0019", e.span, "'TaskGroup()' expects 0 arguments");
+      return types_.error_ty();
+    }
+    ResolvedCall rc;
+    rc.kind = CallTargetKind::TaskGroupNew;
+    rc.target_type = types_.task_group_ty();
+    res_.calls[eid] = std::move(rc);
+    return types_.task_group_ty();
+  }
+
+  if (name == sym_task_run_) {
+    if (!in_async_func_) {
+      diags_.error("S0030", e.span,
+                   "cannot call async 'taskRun' from a synchronous function");
+    } else if (!inside_await_) {
+      diags_.error("S0030", e.span,
+                   "call to async 'taskRun' must be marked with 'await'");
+    }
+    if (e.call_args.size() != 1) {
+      diags_.error("S0019", e.span, "'taskRun' expects 1 closure argument '() -> Int64'");
+      return types_.error_ty();
+    }
+    TypeId fn_i64 = types_.intern_function({}, types_.i64_ty());
+    ExprId arg_e = e.call_args[0].value;
+    bool saved_await = inside_await_;
+    inside_await_ = false;
+    check_expr(arg_e, fn_i64);
+    inside_await_ = saved_await;
+    auto cit = res_.closures.find(arg_e);
+    if (cit != res_.closures.end()) {
+      for (const auto &cap : cit->second.captures) {
+        if (!types_.is_sendable(cap.type)) {
+          diags_.error("S0036", e.span,
+                       "cannot capture non-Sendable type '" +
+                           types_.format_type(cap.type) + "' ('" +
+                           std::string(interner_.str(cap.name)) +
+                           "') across concurrent taskRun boundary");
+        }
+      }
+    }
+    ResolvedCall rc;
+    rc.kind = CallTargetKind::TaskRun;
+    rc.target_type = types_.i64_ty();
+    rc.ordered_args.push_back(arg_e);
+    res_.calls[eid] = std::move(rc);
+    return types_.i64_ty();
   }
 
   if (name == sym_cstr_) {
@@ -2877,6 +2984,12 @@ TypeId Sema::synth_expr(ExprId eid) {
           break;
         }
         if (mname == "isEmpty") {
+          result = types_.bool_ty();
+          break;
+        }
+      }
+      if (ti.kind == TypeKind::TaskGroup) {
+        if (interner_.str(e.ident) == "isCancelled") {
           result = types_.bool_ty();
           break;
         }

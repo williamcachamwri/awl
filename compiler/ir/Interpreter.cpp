@@ -608,6 +608,12 @@ class IrInterpreter {
           case IrOp::ArrayPush:
           case IrOp::ArrayElemPtr:
           case IrOp::ArrayPop:
+          case IrOp::TaskGroupNew:
+          case IrOp::TaskGroupAdd:
+          case IrOp::TaskGroupWait:
+          case IrOp::TaskGroupCancel:
+          case IrOp::TaskGroupIsCancelled:
+          case IrOp::TaskRun:
           case IrOp::MakeClosure:
           case IrOp::CallIndirect:
           case IrOp::CallVirtual:

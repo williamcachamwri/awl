@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace awl {
@@ -23,6 +24,10 @@ struct ImportedCFunction {
   std::string name;
   std::string return_type;
   std::vector<std::string> param_types;
+  std::string awl_return_type;
+  std::vector<std::string> awl_param_types;
+  bool is_variadic = false;
+  bool awl_compatible = false;
 };
 
 struct SdkImportResult {
@@ -46,5 +51,13 @@ bool apple_framework_exists_in_sdk(const std::string &sdk_path,
 SdkImportResult import_apple_framework(const std::string &sdk_path,
                                        const std::string &framework_name,
                                        const std::string &target_triple = "arm64-apple-macosx15.0.0");
+
+// Synthesizes real Awl `extern func` and `typealias` declarations from a
+// libclang-parsed Apple SDK result, filtered to referenced symbols not already
+// declared in user source.
+std::string synthesize_awl_sdk_decls(
+    const SdkImportResult &imported,
+    const std::unordered_set<std::string> &referenced_names,
+    const std::unordered_set<std::string> &already_declared);
 
 }  // namespace awl

@@ -27,6 +27,11 @@ enum class CallTargetKind : uint8_t {
   BuiltinOld,
   ArrayAppend,
   ArrayPop,
+  TaskGroupNew,
+  TaskGroupAdd,
+  TaskGroupWait,
+  TaskGroupCancel,
+  TaskRun,
   Indirect,
 };
 
@@ -219,6 +224,8 @@ class Sema {
   SymbolId sym_print_float_ = kInvalidSymbolId;
   SymbolId sym_print_str_ = kInvalidSymbolId;
   SymbolId sym_cstr_ = kInvalidSymbolId;
+  SymbolId sym_task_run_ = kInvalidSymbolId;
+  SymbolId sym_task_group_ = kInvalidSymbolId;
   SymbolId sym_self_type_ = kInvalidSymbolId;
   SymbolId sym_self_ = kInvalidSymbolId;
 };
