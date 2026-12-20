@@ -1,0 +1,36 @@
+// Native macOS QuartzCore (Core Animation) reference application compiled by awlc.
+// Instantiates a real CALayer and exercises ARM64 float32 Objective-C dispatch.
+import Foundation
+import QuartzCore
+
+extern func awl_objc_autorelease_push() -> RawPointer
+extern func awl_objc_autorelease_pop(pool: RawPointer)
+extern func awl_objc_get_class(name: RawPointer) -> RawPointer?
+extern func awl_objc_sel(name: RawPointer) -> RawPointer
+extern func awl_objc_msg0(obj: RawPointer, sel: RawPointer) -> RawPointer?
+extern func awl_objc_msg0_f32(obj: RawPointer, sel: RawPointer) -> Float32
+extern func awl_objc_msg1_f32_void(obj: RawPointer, sel: RawPointer, arg0: Float32)
+
+func main() -> Int32 {
+  var read_back: Float32 = 0.0
+  unsafe {
+    let pool = awl_objc_autorelease_push()
+    if let cls = awl_objc_get_class(name: cstr("CALayer")) {
+      let sel_layer = awl_objc_sel(name: cstr("layer"))
+      if let layer = awl_objc_msg0(obj: cls, sel: sel_layer) {
+        let sel_set_opacity = awl_objc_sel(name: cstr("setOpacity:"))
+        let sel_opacity = awl_objc_sel(name: cstr("opacity"))
+        awl_objc_msg1_f32_void(obj: layer, sel: sel_set_opacity, arg0: 0.75)
+        read_back = awl_objc_msg0_f32(obj: layer, sel: sel_opacity)
+      }
+    }
+    awl_objc_autorelease_pop(pool: pool)
+  }
+
+  printFloat(Float64(read_back))
+  if read_back >= 0.74 && read_back <= 0.76 {
+    printStr("PASS Awl native QuartzCore CALayer probe")
+    return 0
+  }
+  return 1
+}

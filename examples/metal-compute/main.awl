@@ -1,0 +1,65 @@
+// Native macOS Metal.framework reference application compiled by awlc.
+// Queries the Apple Silicon GPU via MTLCreateSystemDefaultDevice and allocates
+// a real 4096-byte shared MTLBuffer via public Objective-C runtime dispatch.
+import Foundation
+import Metal
+
+extern func MTLCreateSystemDefaultDevice() -> RawPointer?
+extern func awl_objc_autorelease_push() -> RawPointer
+extern func awl_objc_autorelease_pop(pool: RawPointer)
+extern func awl_objc_sel(name: RawPointer) -> RawPointer
+extern func awl_objc_msg0(obj: RawPointer, sel: RawPointer) -> RawPointer
+extern func awl_objc_msg0_i64(obj: RawPointer, sel: RawPointer) -> Int64
+extern func awl_objc_msg2_i64_i64_ret_ptr(obj: RawPointer, sel: RawPointer,
+                                          arg0: Int64, arg1: Int64) -> RawPointer?
+extern func awl_objc_nsstring_utf8_ptr(nsstr: RawPointer) -> RawPointer
+extern func awl_objc_release(obj: RawPointer)
+
+verified func align_gpu_buffer(requested: Int64) -> Int64
+  requires requested >= 1
+  requires requested <= 1048576
+  ensures result >= requested
+{
+  let rem = requested % 256
+  if rem == 0 {
+    return requested
+  }
+  return requested + (256 - rem)
+}
+
+func main() -> Int32 {
+  let buf_size = align_gpu_buffer(requested: 4000)
+  if buf_size != 4096 {
+    return 1
+  }
+
+  var actual_len: Int64 = -1
+  var had_device: Bool = false
+  unsafe {
+    let pool = awl_objc_autorelease_push()
+    if let dev = MTLCreateSystemDefaultDevice() {
+      had_device = true
+      let sel_new_buf = awl_objc_sel(name: cstr("newBufferWithLength:options:"))
+      let sel_length = awl_objc_sel(name: cstr("length"))
+      // MTLResourceStorageModeShared == 0
+      if let buf = awl_objc_msg2_i64_i64_ret_ptr(obj: dev, sel: sel_new_buf,
+                                                 arg0: buf_size, arg1: 0) {
+        actual_len = awl_objc_msg0_i64(obj: buf, sel: sel_length)
+        awl_objc_release(obj: buf)
+      }
+      awl_objc_release(obj: dev)
+    }
+    awl_objc_autorelease_pop(pool: pool)
+  }
+
+  if !had_device {
+    printStr("SKIP Metal GPU unavailable on headless host")
+    return 0
+  }
+  printInt(actual_len)
+  if actual_len == 4096 {
+    printStr("PASS Awl native Metal.framework GPU buffer probe")
+    return 0
+  }
+  return 2
+}

@@ -1,0 +1,99 @@
+// Native macOS AppKit + static @objc class + @MainActor + formal verification app.
+import Foundation
+import AppKit
+
+extern func awl_objc_autorelease_push() -> RawPointer
+extern func awl_objc_autorelease_pop(pool: RawPointer)
+extern func awl_objc_get_class(name: RawPointer) -> RawPointer?
+extern func awl_objc_sel(name: RawPointer) -> RawPointer
+extern func awl_objc_msg0(obj: RawPointer, sel: RawPointer) -> RawPointer?
+extern func awl_objc_msg1_i64_ret_i64(obj: RawPointer, sel: RawPointer, arg0: Int64) -> Int64
+extern func awl_objc_release(obj: RawPointer)
+extern func awl_appkit_probe_window(title_utf8: RawPointer, width: Float64, height: Float64) -> Float64
+extern func awl_debug_live_objects() -> UInt64
+
+verified func clamp_step(delta: Int64) -> Int64
+  ensures result >= -100
+  ensures result <= 100
+{
+  if delta < -100 {
+    return -100
+  }
+  if delta > 100 {
+    return 100
+  }
+  return delta
+}
+
+@MainActor
+class CounterModel {
+  var total: Int64
+
+  init(start: Int64) {
+    self.total = start
+  }
+
+  func apply(delta: Int64) -> Int64 {
+    let safe_delta = clamp_step(delta: delta)
+    self.total += safe_delta
+    return self.total
+  }
+}
+
+@objc
+class AwlCounterController: NSObject {
+  func step(amount: Int64) -> Int64 {
+    return clamp_step(delta: amount) * 2
+  }
+}
+
+@MainActor
+func run_counter_app() -> Int32 {
+  let model = CounterModel(start: 10)
+  let s1 = model.apply(delta: 25)
+  let s2 = model.apply(delta: 500)  // clamped to +100 -> 135
+  if s1 != 35 || s2 != 135 {
+    return 1
+  }
+
+  var objc_res: Int64 = 0
+  var win_w: Float64 = 0.0
+  unsafe {
+    let pool = awl_objc_autorelease_push()
+    if let cls = awl_objc_get_class(name: cstr("AwlCounterController")) {
+      let sel_alloc = awl_objc_sel(name: cstr("alloc"))
+      let sel_init = awl_objc_sel(name: cstr("init"))
+      let sel_step = awl_objc_sel(name: cstr("step:"))
+      if let raw = awl_objc_msg0(obj: cls, sel: sel_alloc) {
+        if let inst = awl_objc_msg0(obj: raw, sel: sel_init) {
+          objc_res = awl_objc_msg1_i64_ret_i64(obj: inst, sel: sel_step, arg0: 21)
+          awl_objc_release(obj: inst)
+        }
+      }
+    }
+    win_w = awl_appkit_probe_window(title_utf8: cstr("Awl Counter"), width: 640.0, height: 480.0)
+    awl_objc_autorelease_pop(pool: pool)
+  }
+
+  if objc_res != 42 || win_w < 639.0 || win_w > 641.0 {
+    return 2
+  }
+  return 0
+}
+
+@MainActor
+func main() -> Int32 {
+  let rc = run_counter_app()
+  if rc != 0 {
+    return rc
+  }
+  var live: UInt64 = 1
+  unsafe {
+    live = awl_debug_live_objects()
+  }
+  if live != 0 {
+    return 3
+  }
+  printStr("PASS Awl native AppKit Counter app (@objc + @MainActor + verified)")
+  return 0
+}

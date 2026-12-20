@@ -153,3 +153,22 @@ codesign --verify --strict "$TMP/AwlWindowDemo.app"
 "$AWL_ABI" --inspect "$TMP/AwlWindowDemo.app/Contents/MacOS/AwlWindowDemo" | grep -q "Swift runtime linkage: NONE (OK)"
 "$TMP/AwlWindowDemo.app/Contents/MacOS/AwlWindowDemo" | grep -q "PASS Awl native AppKit window probe"
 echo "PASS awl CLI lifecycle and signed macOS .app bundle verification"
+
+# 5. Native macOS reference applications: Metal, QuartzCore (Core Animation), and AppKit Counter .app
+"$AWLC" -O2 "$REPO_ROOT/examples/metal-compute/main.awl" -o "$TMP/metal_compute"
+"$AWL_ABI" --inspect "$TMP/metal_compute" | grep -q "Metal.framework"
+"$AWL_ABI" --inspect "$TMP/metal_compute" | grep -q "Swift runtime linkage: NONE (OK)"
+"$TMP/metal_compute" | grep -qE "PASS Awl native Metal.framework GPU buffer probe|SKIP Metal GPU"
+
+"$AWLC" -O2 "$REPO_ROOT/examples/core-animation/main.awl" -o "$TMP/core_anim"
+"$AWL_ABI" --inspect "$TMP/core_anim" | grep -q "QuartzCore.framework"
+"$AWL_ABI" --inspect "$TMP/core_anim" | grep -q "Swift runtime linkage: NONE (OK)"
+"$TMP/core_anim" | grep -q "PASS Awl native QuartzCore CALayer probe"
+
+"$AWL" bundle "$REPO_ROOT/examples/appkit-counter/main.awl" \
+  --name AwlCounter --id org.awl-lang.Counter -o "$TMP/AwlCounter.app"
+plutil -lint "$TMP/AwlCounter.app/Contents/Info.plist" >/dev/null
+codesign --verify --strict "$TMP/AwlCounter.app"
+"$AWL_ABI" --inspect "$TMP/AwlCounter.app/Contents/MacOS/AwlCounter" | grep -q "Swift runtime linkage: NONE (OK)"
+"$TMP/AwlCounter.app/Contents/MacOS/AwlCounter" | grep -q "PASS Awl native AppKit Counter app"
+echo "PASS native macOS Metal, Core Animation, and AppKit Counter reference apps"
