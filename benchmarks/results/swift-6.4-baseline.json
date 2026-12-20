@@ -1,0 +1,742 @@
+{
+  "environment": {
+    "cpu": "Apple M1",
+    "macos_version": "27.2.1",
+    "swiftc_version": "Apple Swift version 6.4 (swiftlang-6.4.0.23.5 clang-2100.3.23.3)",
+    "sdk": "/Applications/Xcode-beta.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.0.sdk",
+    "warmups": 2,
+    "samples": 5
+  },
+  "compiler_empty_typecheck_startup": {
+    "wall": {
+      "samples": [
+        135.536,
+        135.827,
+        174.664,
+        137.535,
+        140.33
+      ],
+      "median_ms": 137.535,
+      "mean_ms": 144.778,
+      "min_ms": 135.536,
+      "max_ms": 174.664,
+      "p95_ms": 174.664,
+      "stdev_ms": 16.815
+    },
+    "peak_rss_mb": 42.56
+  },
+  "single_file_workloads": {
+    "01_minimal.swift": {
+      "Onone": {
+        "opt": "-Onone",
+        "compile": {
+          "samples": [
+            241.448,
+            290.245,
+            310.129,
+            301.542,
+            259.526
+          ],
+          "median_ms": 290.245,
+          "mean_ms": 280.578,
+          "min_ms": 241.448,
+          "max_ms": 310.129,
+          "p95_ms": 310.129,
+          "stdev_ms": 29.071
+        },
+        "compile_peak_rss_mb": 77.3,
+        "binary_size_bytes": 52192,
+        "arc_call_sites": {
+          "swift_retain": 0,
+          "swift_release": 0,
+          "swift_bridgeObjectRetain": 0,
+          "swift_bridgeObjectRelease": 0,
+          "objc_retain": 0,
+          "objc_release": 0,
+          "objc_msgSend": 0
+        },
+        "runtime": {
+          "samples": [
+            6.244,
+            7.163,
+            5.567,
+            6.097,
+            5.358
+          ],
+          "median_ms": 6.097,
+          "mean_ms": 6.086,
+          "min_ms": 5.358,
+          "max_ms": 7.163,
+          "p95_ms": 7.163,
+          "stdev_ms": 0.704
+        },
+        "runtime_peak_rss_mb": 1.91
+      },
+      "O": {
+        "opt": "-O",
+        "compile": {
+          "samples": [
+            327.735,
+            321.096,
+            330.054,
+            302.905,
+            283.959
+          ],
+          "median_ms": 321.096,
+          "mean_ms": 313.15,
+          "min_ms": 283.959,
+          "max_ms": 330.054,
+          "p95_ms": 330.054,
+          "stdev_ms": 19.485
+        },
+        "compile_peak_rss_mb": 84.86,
+        "binary_size_bytes": 33888,
+        "arc_call_sites": {
+          "swift_retain": 0,
+          "swift_release": 0,
+          "swift_bridgeObjectRetain": 0,
+          "swift_bridgeObjectRelease": 0,
+          "objc_retain": 0,
+          "objc_release": 0,
+          "objc_msgSend": 0
+        },
+        "runtime": {
+          "samples": [
+            6.292,
+            6.65,
+            5.802,
+            6.489,
+            5.644
+          ],
+          "median_ms": 6.292,
+          "mean_ms": 6.175,
+          "min_ms": 5.644,
+          "max_ms": 6.65,
+          "p95_ms": 6.65,
+          "stdev_ms": 0.436
+        },
+        "runtime_peak_rss_mb": 1.72
+      }
+    },
+    "02_arith_loop.swift": {
+      "Onone": {
+        "opt": "-Onone",
+        "compile": {
+          "samples": [
+            312.663,
+            315.85,
+            310.674,
+            306.273,
+            287.959
+          ],
+          "median_ms": 310.674,
+          "mean_ms": 306.684,
+          "min_ms": 287.959,
+          "max_ms": 315.85,
+          "p95_ms": 315.85,
+          "stdev_ms": 11.028
+        },
+        "compile_peak_rss_mb": 109.81,
+        "binary_size_bytes": 35856,
+        "arc_call_sites": {
+          "swift_retain": 0,
+          "swift_release": 0,
+          "swift_bridgeObjectRetain": 1,
+          "swift_bridgeObjectRelease": 3,
+          "objc_retain": 0,
+          "objc_release": 0,
+          "objc_msgSend": 0
+        },
+        "runtime": {
+          "samples": [
+            28.407,
+            28.907,
+            28.437,
+            28.769,
+            27.806
+          ],
+          "median_ms": 28.437,
+          "mean_ms": 28.465,
+          "min_ms": 27.806,
+          "max_ms": 28.907,
+          "p95_ms": 28.907,
+          "stdev_ms": 0.426
+        },
+        "runtime_peak_rss_mb": 5.38
+      },
+      "O": {
+        "opt": "-O",
+        "compile": {
+          "samples": [
+            316.21,
+            326.473,
+            304.334,
+            305.006,
+            303.134
+          ],
+          "median_ms": 305.006,
+          "mean_ms": 311.031,
+          "min_ms": 303.134,
+          "max_ms": 326.473,
+          "p95_ms": 326.473,
+          "stdev_ms": 10.109
+        },
+        "compile_peak_rss_mb": 114.84,
+        "binary_size_bytes": 34992,
+        "arc_call_sites": {
+          "swift_retain": 0,
+          "swift_release": 0,
+          "swift_bridgeObjectRetain": 0,
+          "swift_bridgeObjectRelease": 2,
+          "objc_retain": 0,
+          "objc_release": 0,
+          "objc_msgSend": 0
+        },
+        "runtime": {
+          "samples": [
+            13.363,
+            13.285,
+            12.146,
+            12.713,
+            12.722
+          ],
+          "median_ms": 12.722,
+          "mean_ms": 12.846,
+          "min_ms": 12.146,
+          "max_ms": 13.363,
+          "p95_ms": 13.363,
+          "stdev_ms": 0.496
+        },
+        "runtime_peak_rss_mb": 5.36
+      }
+    },
+    "03_typecheck_expr.swift": {
+      "Onone": {
+        "opt": "-Onone",
+        "compile": {
+          "samples": [
+            219.111,
+            211.173,
+            214.531,
+            217.646,
+            217.674
+          ],
+          "median_ms": 217.646,
+          "mean_ms": 216.027,
+          "min_ms": 211.173,
+          "max_ms": 219.111,
+          "p95_ms": 219.111,
+          "stdev_ms": 3.188
+        },
+        "compile_peak_rss_mb": 74.86,
+        "binary_size_bytes": 34152,
+        "arc_call_sites": {
+          "swift_retain": 0,
+          "swift_release": 0,
+          "swift_bridgeObjectRetain": 0,
+          "swift_bridgeObjectRelease": 0,
+          "objc_retain": 0,
+          "objc_release": 0,
+          "objc_msgSend": 0
+        },
+        "runtime": {
+          "samples": [
+            7.963,
+            6.651,
+            7.291,
+            6.87,
+            5.793
+          ],
+          "median_ms": 6.87,
+          "mean_ms": 6.914,
+          "min_ms": 5.793,
+          "max_ms": 7.963,
+          "p95_ms": 7.963,
+          "stdev_ms": 0.801
+        },
+        "runtime_peak_rss_mb": 1.7
+      },
+      "O": {
+        "opt": "-O",
+        "compile": {
+          "samples": [
+            238.851,
+            225.071,
+            240.185,
+            229.234,
+            225.329
+          ],
+          "median_ms": 229.234,
+          "mean_ms": 231.734,
+          "min_ms": 225.071,
+          "max_ms": 240.185,
+          "p95_ms": 240.185,
+          "stdev_ms": 7.31
+        },
+        "compile_peak_rss_mb": 81.8,
+        "binary_size_bytes": 33552,
+        "arc_call_sites": {
+          "swift_retain": 0,
+          "swift_release": 0,
+          "swift_bridgeObjectRetain": 0,
+          "swift_bridgeObjectRelease": 0,
+          "objc_retain": 0,
+          "objc_release": 0,
+          "objc_msgSend": 0
+        },
+        "runtime": {
+          "samples": [
+            6.023,
+            5.498,
+            5.724,
+            5.368,
+            4.615
+          ],
+          "median_ms": 5.498,
+          "mean_ms": 5.446,
+          "min_ms": 4.615,
+          "max_ms": 6.023,
+          "p95_ms": 6.023,
+          "stdev_ms": 0.527
+        },
+        "runtime_peak_rss_mb": 1.61
+      }
+    },
+    "04_generics_existentials.swift": {
+      "Onone": {
+        "opt": "-Onone",
+        "compile": {
+          "samples": [
+            224.588,
+            231.426,
+            226.364,
+            228.112,
+            223.177
+          ],
+          "median_ms": 226.364,
+          "mean_ms": 226.733,
+          "min_ms": 223.177,
+          "max_ms": 231.426,
+          "p95_ms": 231.426,
+          "stdev_ms": 3.214
+        },
+        "compile_peak_rss_mb": 79.31,
+        "binary_size_bytes": 56304,
+        "arc_call_sites": {
+          "swift_retain": 0,
+          "swift_release": 1,
+          "swift_bridgeObjectRetain": 4,
+          "swift_bridgeObjectRelease": 4,
+          "objc_retain": 0,
+          "objc_release": 0,
+          "objc_msgSend": 0
+        },
+        "runtime": {
+          "samples": [
+            357.363,
+            301.002,
+            304.633,
+            309.981,
+            317.445
+          ],
+          "median_ms": 309.981,
+          "mean_ms": 318.085,
+          "min_ms": 301.002,
+          "max_ms": 357.363,
+          "p95_ms": 357.363,
+          "stdev_ms": 22.812
+        },
+        "runtime_peak_rss_mb": 7.44
+      },
+      "O": {
+        "opt": "-O",
+        "compile": {
+          "samples": [
+            330.599,
+            330.816,
+            331.717,
+            329.954,
+            331.981
+          ],
+          "median_ms": 330.816,
+          "mean_ms": 331.013,
+          "min_ms": 329.954,
+          "max_ms": 331.981,
+          "p95_ms": 331.981,
+          "stdev_ms": 0.831
+        },
+        "compile_peak_rss_mb": 98.95,
+        "binary_size_bytes": 54168,
+        "arc_call_sites": {
+          "swift_retain": 0,
+          "swift_release": 0,
+          "swift_bridgeObjectRetain": 1,
+          "swift_bridgeObjectRelease": 3,
+          "objc_retain": 0,
+          "objc_release": 0,
+          "objc_msgSend": 0
+        },
+        "runtime": {
+          "samples": [
+            15.268,
+            15.116,
+            14.322,
+            14.297,
+            14.448
+          ],
+          "median_ms": 14.448,
+          "mean_ms": 14.69,
+          "min_ms": 14.297,
+          "max_ms": 15.268,
+          "p95_ms": 15.268,
+          "stdev_ms": 0.465
+        },
+        "runtime_peak_rss_mb": 7.19
+      }
+    },
+    "05_arc_objects.swift": {
+      "Onone": {
+        "opt": "-Onone",
+        "compile": {
+          "samples": [
+            236.05,
+            245.63,
+            237.617,
+            238.609,
+            244.803
+          ],
+          "median_ms": 238.609,
+          "mean_ms": 240.542,
+          "min_ms": 236.05,
+          "max_ms": 245.63,
+          "p95_ms": 245.63,
+          "stdev_ms": 4.374
+        },
+        "compile_peak_rss_mb": 80.31,
+        "binary_size_bytes": 54600,
+        "arc_call_sites": {
+          "swift_retain": 13,
+          "swift_release": 12,
+          "swift_bridgeObjectRetain": 0,
+          "swift_bridgeObjectRelease": 0,
+          "objc_retain": 0,
+          "objc_release": 0,
+          "objc_msgSend": 0
+        },
+        "runtime": {
+          "samples": [
+            99.051,
+            99.451,
+            100.254,
+            99.423,
+            99.267
+          ],
+          "median_ms": 99.423,
+          "mean_ms": 99.489,
+          "min_ms": 99.051,
+          "max_ms": 100.254,
+          "p95_ms": 100.254,
+          "stdev_ms": 0.456
+        },
+        "runtime_peak_rss_mb": 2.28
+      },
+      "O": {
+        "opt": "-O",
+        "compile": {
+          "samples": [
+            304.484,
+            302.229,
+            307.339,
+            305.005,
+            310.266
+          ],
+          "median_ms": 305.005,
+          "mean_ms": 305.865,
+          "min_ms": 302.229,
+          "max_ms": 310.266,
+          "p95_ms": 310.266,
+          "stdev_ms": 3.058
+        },
+        "compile_peak_rss_mb": 90.89,
+        "binary_size_bytes": 52560,
+        "arc_call_sites": {
+          "swift_retain": 5,
+          "swift_release": 6,
+          "swift_bridgeObjectRetain": 0,
+          "swift_bridgeObjectRelease": 0,
+          "objc_retain": 0,
+          "objc_release": 0,
+          "objc_msgSend": 0
+        },
+        "runtime": {
+          "samples": [
+            56.94,
+            65.697,
+            56.495,
+            56.447,
+            57.762
+          ],
+          "median_ms": 56.94,
+          "mean_ms": 58.668,
+          "min_ms": 56.447,
+          "max_ms": 65.697,
+          "p95_ms": 65.697,
+          "stdev_ms": 3.965
+        },
+        "runtime_peak_rss_mb": 2.05
+      }
+    },
+    "07_appkit_minimal.swift": {
+      "Onone": {
+        "opt": "-Onone",
+        "compile": {
+          "samples": [
+            389.74,
+            375.055,
+            390.58,
+            385.773,
+            377.963
+          ],
+          "median_ms": 385.773,
+          "mean_ms": 383.822,
+          "min_ms": 375.055,
+          "max_ms": 390.58,
+          "p95_ms": 390.58,
+          "stdev_ms": 6.994
+        },
+        "compile_peak_rss_mb": 184.86,
+        "binary_size_bytes": 53080,
+        "arc_call_sites": {
+          "swift_retain": 0,
+          "swift_release": 0,
+          "swift_bridgeObjectRetain": 0,
+          "swift_bridgeObjectRelease": 1,
+          "objc_retain": 1,
+          "objc_release": 2,
+          "objc_msgSend": 2
+        },
+        "runtime": {
+          "samples": [
+            12.471,
+            10.212,
+            9.368,
+            8.523,
+            8.046
+          ],
+          "median_ms": 9.368,
+          "mean_ms": 9.724,
+          "min_ms": 8.046,
+          "max_ms": 12.471,
+          "p95_ms": 12.471,
+          "stdev_ms": 1.744
+        },
+        "runtime_peak_rss_mb": 5.36
+      },
+      "O": {
+        "opt": "-O",
+        "compile": {
+          "samples": [
+            390.423,
+            401.225,
+            390.754,
+            391.035,
+            377.921
+          ],
+          "median_ms": 390.754,
+          "mean_ms": 390.271,
+          "min_ms": 377.921,
+          "max_ms": 401.225,
+          "p95_ms": 401.225,
+          "stdev_ms": 8.267
+        },
+        "compile_peak_rss_mb": 184.08,
+        "binary_size_bytes": 52368,
+        "arc_call_sites": {
+          "swift_retain": 0,
+          "swift_release": 0,
+          "swift_bridgeObjectRetain": 0,
+          "swift_bridgeObjectRelease": 0,
+          "objc_retain": 0,
+          "objc_release": 1,
+          "objc_msgSend": 2
+        },
+        "runtime": {
+          "samples": [
+            8.068,
+            7.611,
+            6.646,
+            7.03,
+            6.917
+          ],
+          "median_ms": 7.03,
+          "mean_ms": 7.254,
+          "min_ms": 6.646,
+          "max_ms": 8.068,
+          "p95_ms": 8.068,
+          "stdev_ms": 0.575
+        },
+        "runtime_peak_rss_mb": 5.38
+      }
+    }
+  },
+  "typecheck_nil_coalescing_scaling": [
+    {
+      "terms": 4,
+      "returncode": 0,
+      "wall_ms": 146.03,
+      "peak_rss_mb": 56.09,
+      "timed_out": false,
+      "diagnostic": ""
+    },
+    {
+      "terms": 6,
+      "returncode": 0,
+      "wall_ms": 144.853,
+      "peak_rss_mb": 56.03,
+      "timed_out": false,
+      "diagnostic": ""
+    },
+    {
+      "terms": 8,
+      "returncode": 0,
+      "wall_ms": 145.492,
+      "peak_rss_mb": 56.44,
+      "timed_out": false,
+      "diagnostic": ""
+    },
+    {
+      "terms": 10,
+      "returncode": 0,
+      "wall_ms": 145.929,
+      "peak_rss_mb": 56.39,
+      "timed_out": false,
+      "diagnostic": ""
+    },
+    {
+      "terms": 12,
+      "returncode": 0,
+      "wall_ms": 148.513,
+      "peak_rss_mb": 56.53,
+      "timed_out": false,
+      "diagnostic": ""
+    },
+    {
+      "terms": 14,
+      "returncode": 0,
+      "wall_ms": 155.476,
+      "peak_rss_mb": 56.73,
+      "timed_out": false,
+      "diagnostic": ""
+    },
+    {
+      "terms": 16,
+      "returncode": 0,
+      "wall_ms": 147.329,
+      "peak_rss_mb": 56.84,
+      "timed_out": false,
+      "diagnostic": ""
+    }
+  ],
+  "typecheck_overloaded_operator_scaling": [
+    {
+      "terms": 4,
+      "returncode": 0,
+      "wall_ms": 149.358,
+      "peak_rss_mb": 59.12,
+      "timed_out": false,
+      "diagnostic": ""
+    },
+    {
+      "terms": 6,
+      "returncode": 0,
+      "wall_ms": 150.763,
+      "peak_rss_mb": 59.23,
+      "timed_out": false,
+      "diagnostic": ""
+    },
+    {
+      "terms": 8,
+      "returncode": 0,
+      "wall_ms": 160.138,
+      "peak_rss_mb": 59.17,
+      "timed_out": false,
+      "diagnostic": ""
+    },
+    {
+      "terms": 10,
+      "returncode": 0,
+      "wall_ms": 186.158,
+      "peak_rss_mb": 59.42,
+      "timed_out": false,
+      "diagnostic": ""
+    },
+    {
+      "terms": 12,
+      "returncode": 0,
+      "wall_ms": 298.299,
+      "peak_rss_mb": 60.3,
+      "timed_out": false,
+      "diagnostic": ""
+    },
+    {
+      "terms": 14,
+      "returncode": 0,
+      "wall_ms": 752.077,
+      "peak_rss_mb": 62.77,
+      "timed_out": false,
+      "diagnostic": ""
+    },
+    {
+      "terms": 16,
+      "returncode": 0,
+      "wall_ms": 2587.878,
+      "peak_rss_mb": 71.81,
+      "timed_out": false,
+      "diagnostic": ""
+    }
+  ],
+  "multifile_incremental": {
+    "files": 20,
+    "clean_Onone": {
+      "samples": [
+        544.025,
+        470.982,
+        466.892
+      ],
+      "median_ms": 470.982,
+      "mean_ms": 493.966,
+      "min_ms": 466.892,
+      "max_ms": 544.025,
+      "p95_ms": 544.025,
+      "stdev_ms": 43.4
+    },
+    "incremental_leaf_body_edit_Onone": {
+      "samples": [
+        214.984,
+        214.072,
+        215.612,
+        216.224,
+        216.956
+      ],
+      "median_ms": 215.612,
+      "mean_ms": 215.569,
+      "min_ms": 214.072,
+      "max_ms": 216.956,
+      "p95_ms": 216.956,
+      "stdev_ms": 1.111
+    },
+    "incremental_shared_struct_edit_Onone": {
+      "samples": [
+        516.718,
+        539.675,
+        587.939
+      ],
+      "median_ms": 539.675,
+      "mean_ms": 548.111,
+      "min_ms": 516.718,
+      "max_ms": 587.939,
+      "p95_ms": 587.939,
+      "stdev_ms": 36.352
+    }
+  }
+}
