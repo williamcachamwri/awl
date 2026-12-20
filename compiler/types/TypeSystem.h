@@ -59,6 +59,8 @@ struct TypeInfo {
   bool is_objc = false;
   uint32_t size = 0;
   uint32_t align = 1;
+  uint32_t instance_size = 0;   // Heap object size for Class (header + fields)
+  uint32_t instance_align = 8;  // Heap object alignment for Class
 
   TypeId inner = kInvalidTypeId;       // Optional<T>
   TypeId super_type = kInvalidTypeId;  // Class inheritance
@@ -101,6 +103,8 @@ class TypeRegistry {
   bool is_float(TypeId id) const;
   bool is_numeric(TypeId id) const { return is_integer(id) || is_float(id); }
   bool is_refcounted(TypeId id) const;
+  bool is_awl_refcounted(TypeId id) const;
+  bool is_niche_optional(TypeId id) const;
   bool is_noncopyable(TypeId id) const;
   uint32_t int_bit_width(TypeId id) const;
   bool fits_int_literal(TypeId id, uint64_t val, bool negated) const;

@@ -167,9 +167,19 @@ class FuncOwnershipChecker {
         std::unordered_set<SymbolId> mut_borrowed;
         std::unordered_set<SymbolId> any_accessed;
 
-        const FuncSig *sig = (rc.kind == CallTargetKind::Function)
-                                 ? &sema_.func_sigs.at(rc.func_decl)
-                                 : nullptr;
+        const FuncSig *sig =
+            ((rc.kind == CallTargetKind::Function ||
+              rc.kind == CallTargetKind::Method ||
+              rc.kind == CallTargetKind::ClassCtor) &&
+             rc.func_decl != kInvalidDecl)
+                ? &sema_.func_sigs.at(rc.func_decl)
+                : nullptr;
+
+        if (rc.kind == CallTargetKind::Method && rc.receiver != kInvalidExpr) {
+          SymbolId recv_root = root_ident(rc.receiver);
+          if (recv_root != kInvalidSymbolId) any_accessed.insert(recv_root);
+          check_expr(rc.receiver, state, false);
+        }
 
         for (size_t i = 0; i < rc.ordered_args.size(); ++i) {
           ExprId ae = rc.ordered_args[i];
@@ -268,17 +278,55 @@ class FuncOwnershipChecker {
         break;
       }
       case StmtKind::If: {
-        check_expr(s.cond, state, false);
-        StateMap then_state = state;
-        StateMap else_state = state;
-        check_stmt(s.then_body, then_state);
-        if (s.else_body != kInvalidStmt) {
-          check_stmt(s.else_body, else_state);
+        if (s.var_name != kInvalidSymbolId) {
+          check_expr(s.init_expr, state, false);
+          StateMap then_state = state;
+          StateMap else_state = state;
+          TypeId inner_ty = sema_.stmt_var_types[sid];
+          then_state[s.var_name] =
+              LocalInfo{inner_ty, types_.is_noncopyable(inner_ty),
+                        BindingState::Init, SourceSpan{}};
+          check_stmt(s.then_body, then_state);
+          if (s.else_body != kInvalidStmt) {
+            check_stmt(s.else_body, else_state);
+          }
+          state = join_states(then_state, else_state);
+        } else {
+          check_expr(s.cond, state, false);
+          StateMap then_state = state;
+          StateMap else_state = state;
+          check_stmt(s.then_body, then_state);
+          if (s.else_body != kInvalidStmt) {
+            check_stmt(s.else_body, else_state);
+          }
+          state = join_states(then_state, else_state);
         }
-        state = join_states(then_state, else_state);
         break;
       }
       case StmtKind::While: {
+        if (s.var_name != kInvalidSymbolId) {
+          check_expr(s.init_expr, state, false);
+          StateMap body_state = state;
+          TypeId inner_ty = sema_.stmt_var_types[sid];
+          body_state[s.var_name] =
+              LocalInfo{inner_ty, types_.is_noncopyable(inner_ty),
+                        BindingState::Init, SourceSpan{}};
+          check_stmt(s.then_body, body_state);
+          StateMap second_pass = join_states(state, body_state);
+          check_expr(s.init_expr, second_pass, false);
+          for (const auto &[sym, after] : body_state) {
+            auto before_it = state.find(sym);
+            if (before_it != state.end() &&
+                before_it->second.state == BindingState::Init &&
+                after.state == BindingState::Moved) {
+              diags_.error("O0002", after.moved_at,
+                           "binding '" + std::string(interner_.str(sym)) +
+                               "' moved inside loop without re-initialization");
+            }
+          }
+          state = second_pass;
+          break;
+        }
         check_expr(s.cond, state, false);
         // Simulate two loop passes to catch loop-carried use-after-move.
         StateMap body_state = state;
@@ -356,6 +404,16 @@ bool check_ownership(const ModuleAst &mod, const SemaResult &sema,
       auto it = sema.func_sigs.find(did);
       if (it != sema.func_sigs.end()) {
         checker.check_func(d, it->second);
+      }
+    } else if (d.kind == DeclKind::Struct || d.kind == DeclKind::Class) {
+      for (DeclId mem_id : d.members) {
+        const Decl &mem = mod.decls[mem_id];
+        if (mem.kind == DeclKind::Func && mem.body != kInvalidStmt) {
+          auto it = sema.func_sigs.find(mem_id);
+          if (it != sema.func_sigs.end()) {
+            checker.check_func(mem, it->second);
+          }
+        }
       }
     }
   }

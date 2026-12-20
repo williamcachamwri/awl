@@ -13,6 +13,7 @@ namespace awl {
 enum class CallTargetKind : uint8_t {
   Invalid = 0,
   Function,
+  Method,
   StructCtor,
   ClassCtor,
   EnumVariant,
@@ -27,6 +28,7 @@ struct ResolvedCall {
   CallTargetKind kind = CallTargetKind::Invalid;
   DeclId func_decl = kInvalidDecl;
   TypeId target_type = kInvalidTypeId;
+  ExprId receiver = kInvalidExpr;
   uint32_t variant_tag = 0;
   // Reordered argument ExprIds matching callee parameter order
   std::vector<ExprId> ordered_args;
@@ -37,6 +39,9 @@ struct FuncSig {
   SymbolId name = kInvalidSymbolId;
   std::string link_name;
   uint32_t flags = 0;
+  TypeId owner_type = kInvalidTypeId;
+  bool is_init = false;
+  bool is_deinit = false;
   std::vector<SymbolId> param_labels;
   std::vector<SymbolId> param_names;
   std::vector<OwnershipMod> param_ownership;
@@ -52,6 +57,9 @@ struct SemaResult {
   std::unordered_map<SymbolId, TypeId> named_types;
   std::unordered_map<SymbolId, DeclId> functions;
   std::unordered_map<DeclId, FuncSig> func_sigs;
+  std::unordered_map<TypeId, std::unordered_map<SymbolId, DeclId>> methods;
+  std::unordered_map<TypeId, DeclId> inits;
+  std::unordered_map<TypeId, DeclId> deinits;
   std::unordered_map<ExprId, ResolvedCall> calls;
   std::unordered_map<ExprId, uint32_t> member_field_idx;
   std::unordered_map<ExprId, uint32_t> enum_variant_tag;
@@ -78,7 +86,8 @@ class Sema {
   bool compute_struct_layout(TypeId tid, std::vector<uint8_t> &visit_state,
                              SourceSpan span);
   void resolve_func_signatures();
-  void check_func_body(const Decl &fn);
+  void resolve_single_func_sig(DeclId did, TypeId owner_type);
+  void check_func_body(DeclId did);
   void check_contract_expr(ExprId expr, const FuncSig &sig, bool allow_result);
 
   void check_stmt(StmtId sid, bool &guarantees_return);
@@ -101,10 +110,13 @@ class Sema {
 
   std::vector<std::unordered_map<SymbolId, Binding>> scopes_;
   TypeId current_return_ty_ = kInvalidTypeId;
+  TypeId current_self_ty_ = kInvalidTypeId;
+  bool in_init_ = false;
   bool in_verified_func_ = false;
   bool in_unsafe_block_ = false;
   uint32_t loop_depth_ = 0;
   SymbolId sym_result_ = kInvalidSymbolId;
+  SymbolId sym_underscore_ = kInvalidSymbolId;
   SymbolId sym_print_int_ = kInvalidSymbolId;
   SymbolId sym_print_float_ = kInvalidSymbolId;
   SymbolId sym_print_str_ = kInvalidSymbolId;

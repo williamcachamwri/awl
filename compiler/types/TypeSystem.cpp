@@ -118,8 +118,30 @@ bool TypeRegistry::is_float(TypeId id) const {
 
 bool TypeRegistry::is_refcounted(TypeId id) const {
   if (id >= types_.size()) return false;
-  return types_[id].kind == TypeKind::Class ||
-         types_[id].kind == TypeKind::ObjCId;
+  if (types_[id].kind == TypeKind::Class || types_[id].kind == TypeKind::ObjCId) {
+    return true;
+  }
+  if (types_[id].kind == TypeKind::Optional && types_[id].inner < types_.size()) {
+    TypeKind ik = types_[types_[id].inner].kind;
+    return ik == TypeKind::Class || ik == TypeKind::ObjCId;
+  }
+  return false;
+}
+
+bool TypeRegistry::is_awl_refcounted(TypeId id) const {
+  if (id >= types_.size()) return false;
+  if (types_[id].kind == TypeKind::Class) return true;
+  if (types_[id].kind == TypeKind::Optional && types_[id].inner < types_.size()) {
+    return types_[types_[id].inner].kind == TypeKind::Class;
+  }
+  return false;
+}
+
+bool TypeRegistry::is_niche_optional(TypeId id) const {
+  if (id >= types_.size() || types_[id].kind != TypeKind::Optional) return false;
+  if (types_[id].inner >= types_.size()) return false;
+  TypeKind ik = types_[types_[id].inner].kind;
+  return ik == TypeKind::Class || ik == TypeKind::ObjCId || ik == TypeKind::RawPtr;
 }
 
 bool TypeRegistry::is_noncopyable(TypeId id) const {

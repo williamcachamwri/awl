@@ -126,4 +126,42 @@ AWL_TEST(ownership_rejects_move_inside_loop) {
   AWL_CHECK(out.find("O0002") != std::string::npos);
 }
 
+AWL_TEST(ownership_checks_class_methods_and_optional_bindings) {
+  std::string out;
+  AWL_CHECK(run_ownership(
+      "final class Node {\n"
+      "  var value: Int64\n"
+      "  var next: Node?\n"
+      "  init(value: Int64, next: Node?) { self.value = value; self.next = next }\n"
+      "  func read() -> Int64 { return self.value }\n"
+      "}\n"
+      "func readBorrow(n: borrow Node) -> Int64 { return n.read() }\n"
+      "func walk(head: Node?) -> Int64 {\n"
+      "  var cur: Node? = head\n"
+      "  var sum: Int64 = 0\n"
+      "  while let n = cur {\n"
+      "    sum += readBorrow(n: borrow n)\n"
+      "    cur = n.next\n"
+      "  }\n"
+      "  return sum\n"
+      "}\n",
+      &out));
+
+  // Verify ownership checker runs inside class methods too
+  out.clear();
+  AWL_CHECK(!run_ownership(
+      "noncopyable struct Token { var id: Int64 }\n"
+      "func consume(t: move Token) {}\n"
+      "class Holder {\n"
+      "  var x: Int64\n"
+      "  func bad() -> Int64 {\n"
+      "    let t = Token(id: 1)\n"
+      "    consume(t: move t)\n"
+      "    return t.id\n"
+      "  }\n"
+      "}\n",
+      &out));
+  AWL_CHECK(out.find("O0002") != std::string::npos);
+}
+
 int main() { return awl::test::run_all_tests(); }

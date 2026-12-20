@@ -96,4 +96,50 @@ AWL_TEST(sema_linear_scaling_on_100_term_expression_chain) {
   AWL_CHECK(ms < 100);
 }
 
+AWL_TEST(sema_classes_methods_init_deinit_and_niche_optionals) {
+  SourceManager sm;
+  StringInterner interner;
+  DiagnosticEngine diags;
+  TypeRegistry types(interner);
+
+  auto res = run_sema(
+      "final class Node {\n"
+      "  var value: Int64\n"
+      "  var next: Node?\n"
+      "  init(value: Int64, next: Node?) {\n"
+      "    self.value = value\n"
+      "    self.next = next\n"
+      "  }\n"
+      "  deinit {\n"
+      "    let v = self.value\n"
+      "    printInt(v)\n"
+      "  }\n"
+      "  func doubled() -> Int64 { return self.value * 2 }\n"
+      "}\n"
+      "func walk(_ head: Node?) -> Int64 {\n"
+      "  var cur: Node? = head\n"
+      "  var total: Int64 = 0\n"
+      "  while let n = cur {\n"
+      "    total = total &+ n.doubled()\n"
+      "    if cur != nil {\n"
+      "      cur = n.next\n"
+      "    }\n"
+      "  }\n"
+      "  return total\n"
+      "}\n",
+      sm, interner, diags, types);
+
+  AWL_CHECK(!diags.has_errors());
+  TypeId node_ty = res.named_types[interner.intern("Node")];
+  // 16B header + 8B Int64 + 8B Node? = 32B heap instance, 8B reference size
+  AWL_CHECK_EQ(types.info(node_ty).size, 8u);
+  AWL_CHECK_EQ(types.info(node_ty).instance_size, 32u);
+  AWL_CHECK_EQ(types.info(node_ty).instance_align, 8u);
+  TypeId opt_node = types.intern_optional(node_ty);
+  AWL_CHECK(types.is_niche_optional(opt_node));
+  AWL_CHECK_EQ(types.info(opt_node).size, 8u);
+  AWL_CHECK(types.is_awl_refcounted(node_ty));
+  AWL_CHECK(types.is_awl_refcounted(opt_node));
+}
+
 int main() { return awl::test::run_all_tests(); }

@@ -19,6 +19,7 @@ Sema::Sema(const ModuleAst &mod, StringInterner &interner, TypeRegistry &types,
            DiagnosticEngine &diags)
     : mod_(mod), interner_(interner), types_(types), diags_(diags) {
   sym_result_ = interner_.intern("result");
+  sym_underscore_ = interner_.intern("_");
   sym_print_int_ = interner_.intern("printInt");
   sym_print_float_ = interner_.intern("printFloat");
   sym_print_str_ = interner_.intern("printStr");
@@ -36,7 +37,14 @@ SemaResult Sema::analyze() {
   for (DeclId did : mod_.top_level) {
     const Decl &d = mod_.decls[did];
     if (d.kind == DeclKind::Func && d.body != kInvalidStmt) {
-      check_func_body(d);
+      check_func_body(did);
+    } else if (d.kind == DeclKind::Struct || d.kind == DeclKind::Class) {
+      for (DeclId mem_id : d.members) {
+        const Decl &mem = mod_.decls[mem_id];
+        if (mem.kind == DeclKind::Func && mem.body != kInvalidStmt) {
+          check_func_body(mem_id);
+        }
+      }
     }
   }
   return std::move(res_);
@@ -151,7 +159,8 @@ void Sema::resolve_nominal_layouts() {
     } else if (d.kind == DeclKind::Class) {
       TypeId tid = res_.named_types[d.name];
       std::vector<FieldLayout> fields;
-      uint32_t offset = 16;  // After 16-byte Awl/ObjC header (isa/meta + refcount)
+      uint32_t offset = 16;  // After 16-byte Awl/ObjC header (descriptor + refcount)
+      uint32_t max_align = 8;
       for (DeclId mem_id : d.members) {
         const Decl &mem = mod_.decls[mem_id];
         if (mem.kind != DeclKind::Field) continue;
@@ -161,8 +170,12 @@ void Sema::resolve_nominal_layouts() {
         offset = align_up(offset, fa);
         fields.push_back(FieldLayout{mem.name, ft, offset, mem.is_mutable, mem.is_weak});
         offset += fti.size;
+        max_align = std::max(max_align, fa);
       }
-      types_.mut_info(tid).fields = std::move(fields);
+      TypeInfo &ti = types_.mut_info(tid);
+      ti.fields = std::move(fields);
+      ti.instance_align = max_align;
+      ti.instance_size = align_up(offset, max_align);
     } else if (d.kind == DeclKind::Enum) {
       TypeId tid = res_.named_types[d.name];
       std::vector<EnumVariantInfo> variants;
@@ -193,37 +206,71 @@ void Sema::resolve_nominal_layouts() {
   }
 }
 
+void Sema::resolve_single_func_sig(DeclId did, TypeId owner_type) {
+  const Decl &d = mod_.decls[did];
+  FuncSig sig;
+  sig.decl_id = did;
+  sig.name = d.name;
+  sig.flags = d.flags;
+  sig.owner_type = owner_type;
+  sig.is_init = has_flag(d.flags, DeclFlags::Init);
+  sig.is_deinit = has_flag(d.flags, DeclFlags::Deinit);
+
+  if (owner_type != kInvalidTypeId) {
+    std::string owner_name = types_.format_type(owner_type);
+    if (sig.is_init) {
+      sig.link_name = "awl_init_" + owner_name;
+      res_.inits[owner_type] = did;
+    } else if (sig.is_deinit) {
+      sig.link_name = "awl_user_deinit_" + owner_name;
+      res_.deinits[owner_type] = did;
+    } else {
+      sig.link_name = "awl_m_" + owner_name + "_" + std::string(interner_.str(d.name));
+      res_.methods[owner_type][d.name] = did;
+    }
+  } else if (!d.export_name.empty()) {
+    sig.link_name = d.export_name;
+  } else if (has_flag(d.flags, DeclFlags::Extern) ||
+             has_flag(d.flags, DeclFlags::ExportC) ||
+             interner_.str(d.name) == "main") {
+    sig.link_name = std::string(interner_.str(d.name));
+  } else {
+    sig.link_name = "awl_fn_" + std::string(interner_.str(d.name));
+  }
+
+  for (const auto &p : d.params) {
+    sig.param_labels.push_back(p.external_label);
+    sig.param_names.push_back(p.name);
+    sig.param_ownership.push_back(p.ownership);
+    sig.param_types.push_back(resolve_type_ref(p.type));
+  }
+  if (sig.is_init || sig.is_deinit || d.return_type == kInvalidTypeRef) {
+    sig.return_type = types_.void_ty();
+  } else {
+    sig.return_type = resolve_type_ref(d.return_type);
+  }
+  sig.can_throw = d.can_throw;
+  if (d.error_type != kInvalidTypeRef) {
+    sig.error_type = resolve_type_ref(d.error_type);
+  }
+  res_.func_sigs[did] = std::move(sig);
+}
+
 void Sema::resolve_func_signatures() {
   for (DeclId did : mod_.top_level) {
     const Decl &d = mod_.decls[did];
-    if (d.kind != DeclKind::Func) continue;
-    FuncSig sig;
-    sig.decl_id = did;
-    sig.name = d.name;
-    sig.flags = d.flags;
-    if (!d.export_name.empty()) {
-      sig.link_name = d.export_name;
-    } else if (has_flag(d.flags, DeclFlags::Extern) ||
-               has_flag(d.flags, DeclFlags::ExportC) ||
-               interner_.str(d.name) == "main") {
-      sig.link_name = std::string(interner_.str(d.name));
-    } else {
-      sig.link_name = "awl_fn_" + std::string(interner_.str(d.name));
+    if (d.kind == DeclKind::Func) {
+      resolve_single_func_sig(did, kInvalidTypeId);
+    } else if (d.kind == DeclKind::Struct || d.kind == DeclKind::Class) {
+      auto nit = res_.named_types.find(d.name);
+      if (nit == res_.named_types.end()) continue;
+      TypeId tid = nit->second;
+      for (DeclId mem_id : d.members) {
+        if (mod_.decls[mem_id].kind == DeclKind::Func) {
+          resolve_single_func_sig(mem_id, tid);
+        }
+      }
     }
-    for (const auto &p : d.params) {
-      sig.param_labels.push_back(p.external_label);
-      sig.param_names.push_back(p.name);
-      sig.param_ownership.push_back(p.ownership);
-      sig.param_types.push_back(resolve_type_ref(p.type));
-    }
-    sig.return_type = (d.return_type == kInvalidTypeRef)
-                          ? types_.void_ty()
-                          : resolve_type_ref(d.return_type);
-    sig.can_throw = d.can_throw;
-    if (d.error_type != kInvalidTypeRef) {
-      sig.error_type = resolve_type_ref(d.error_type);
-    }
-    res_.func_sigs[did] = std::move(sig);
   }
 }
 
@@ -295,12 +342,15 @@ void Sema::check_contract_expr(ExprId expr, const FuncSig &sig,
   pop_scope();
 }
 
-void Sema::check_func_body(const Decl &fn) {
-  auto it = res_.func_sigs.find(res_.functions[fn.name]);
+void Sema::check_func_body(DeclId did) {
+  const Decl &fn = mod_.decls[did];
+  auto it = res_.func_sigs.find(did);
   if (it == res_.func_sigs.end()) return;
   const FuncSig &sig = it->second;
 
   current_return_ty_ = sig.return_type;
+  current_self_ty_ = sig.owner_type;
+  in_init_ = sig.is_init;
   in_verified_func_ = has_flag(fn.flags, DeclFlags::Verified);
   in_unsafe_block_ = false;
   loop_depth_ = 0;
@@ -332,6 +382,8 @@ void Sema::check_func_body(const Decl &fn) {
   }
 
   pop_scope();
+  current_self_ty_ = kInvalidTypeId;
+  in_init_ = false;
   in_verified_func_ = false;
 }
 
@@ -349,6 +401,11 @@ bool Sema::check_lvalue_mutable(ExprId eid, SourceSpan span) {
     }
     return true;
   }
+  if (e.kind == ExprKind::Self) {
+    if (in_init_) return true;
+    diags_.error("S0009", span, "cannot assign directly to 'self'");
+    return false;
+  }
   if (e.kind == ExprKind::Member) {
     TypeId base_ty = res_.expr_types[e.lhs];
     if (base_ty != types_.error_ty() && types_.info(base_ty).kind == TypeKind::Struct) {
@@ -357,7 +414,8 @@ bool Sema::check_lvalue_mutable(ExprId eid, SourceSpan span) {
     auto fit = res_.member_field_idx.find(eid);
     if (fit != res_.member_field_idx.end()) {
       const auto &fld = types_.info(base_ty).fields[fit->second];
-      if (!fld.is_mutable) {
+      bool init_self_field = in_init_ && mod_.exprs[e.lhs].kind == ExprKind::Self;
+      if (!fld.is_mutable && !init_self_field) {
         diags_.error("S0009", span,
                      "cannot assign to immutable field '" +
                          std::string(interner_.str(fld.name)) + "'");
@@ -410,20 +468,63 @@ void Sema::check_stmt(StmtId sid, bool &guarantees_return) {
       break;
     }
     case StmtKind::If: {
-      TypeId ct = check_expr(s.cond, types_.bool_ty());
-      if (ct != types_.bool_ty() && ct != types_.error_ty()) {
-        diags_.error("S0012", mod_.exprs[s.cond].span,
-                     "if condition must have type Bool, found '" +
-                         types_.format_type(ct) + "'");
-      }
       bool then_ret = false;
       bool else_ret = false;
-      check_stmt(s.then_body, then_ret);
+      if (s.var_name != kInvalidSymbolId) {
+        TypeId opt_ty = synth_expr(s.init_expr);
+        TypeId inner_ty = types_.error_ty();
+        if (opt_ty != types_.error_ty()) {
+          if (types_.info(opt_ty).kind != TypeKind::Optional) {
+            diags_.error("S0018", mod_.exprs[s.init_expr].span,
+                         "'if let' requires an optional expression, found '" +
+                             types_.format_type(opt_ty) + "'");
+          } else {
+            inner_ty = types_.info(opt_ty).inner;
+          }
+        }
+        res_.stmt_var_types[sid] = inner_ty;
+        push_scope();
+        define_local(Binding{s.var_name, inner_ty, s.is_mutable,
+                             OwnershipMod::Default, s.span});
+        check_stmt(s.then_body, then_ret);
+        pop_scope();
+      } else {
+        TypeId ct = check_expr(s.cond, types_.bool_ty());
+        if (ct != types_.bool_ty() && ct != types_.error_ty()) {
+          diags_.error("S0012", mod_.exprs[s.cond].span,
+                       "if condition must have type Bool, found '" +
+                           types_.format_type(ct) + "'");
+        }
+        check_stmt(s.then_body, then_ret);
+      }
       if (s.else_body != kInvalidStmt) check_stmt(s.else_body, else_ret);
       guarantees_return = (s.else_body != kInvalidStmt) && then_ret && else_ret;
       break;
     }
     case StmtKind::While: {
+      if (s.var_name != kInvalidSymbolId) {
+        TypeId opt_ty = synth_expr(s.init_expr);
+        TypeId inner_ty = types_.error_ty();
+        if (opt_ty != types_.error_ty()) {
+          if (types_.info(opt_ty).kind != TypeKind::Optional) {
+            diags_.error("S0018", mod_.exprs[s.init_expr].span,
+                         "'while let' requires an optional expression, found '" +
+                             types_.format_type(opt_ty) + "'");
+          } else {
+            inner_ty = types_.info(opt_ty).inner;
+          }
+        }
+        res_.stmt_var_types[sid] = inner_ty;
+        push_scope();
+        define_local(Binding{s.var_name, inner_ty, s.is_mutable,
+                             OwnershipMod::Default, s.span});
+        ++loop_depth_;
+        bool body_ret = false;
+        check_stmt(s.then_body, body_ret);
+        --loop_depth_;
+        pop_scope();
+        break;
+      }
       TypeId ct = check_expr(s.cond, types_.bool_ty());
       if (ct != types_.bool_ty() && ct != types_.error_ty()) {
         diags_.error("S0012", mod_.exprs[s.cond].span,
@@ -627,6 +728,70 @@ TypeId Sema::check_expr(ExprId eid, TypeId expected) {
 
 TypeId Sema::check_call(const Expr &e, ExprId eid) {
   const Expr &callee = mod_.exprs[e.lhs];
+
+  auto check_sig_args = [&](const FuncSig &sig, ResolvedCall &rc,
+                            const std::string &display_name) -> bool {
+    if (e.call_args.size() != sig.param_types.size()) {
+      diags_.error("S0019", e.span,
+                   display_name + " expects " +
+                       std::to_string(sig.param_types.size()) +
+                       " argument(s), found " + std::to_string(e.call_args.size()));
+      return false;
+    }
+    for (size_t i = 0; i < sig.param_types.size(); ++i) {
+      SymbolId expected_lbl = sig.param_labels[i];
+      if (e.call_args[i].label != kInvalidSymbolId &&
+          (expected_lbl == sym_underscore_ || e.call_args[i].label != expected_lbl)) {
+        diags_.error("S0019", e.call_args[i].span,
+                     "argument label '" +
+                         std::string(interner_.str(e.call_args[i].label)) +
+                         "' does not match parameter '" +
+                         std::string(interner_.str(expected_lbl)) + "'");
+      }
+      ExprId arg_expr = e.call_args[i].value;
+      if (sig.param_ownership[i] == OwnershipMod::Inout) {
+        ExprId target = arg_expr;
+        if (mod_.exprs[arg_expr].kind == ExprKind::Unary &&
+            mod_.exprs[arg_expr].unary_op == UnaryOp::Inout) {
+          target = mod_.exprs[arg_expr].lhs;
+        }
+        synth_expr(target);
+        check_lvalue_mutable(target, e.call_args[i].span);
+      }
+      check_expr(arg_expr, sig.param_types[i]);
+      rc.ordered_args.push_back(arg_expr);
+    }
+    return true;
+  };
+
+  if (callee.kind == ExprKind::Member) {
+    TypeId base_ty = synth_expr(callee.lhs);
+    if (base_ty == types_.error_ty()) return types_.error_ty();
+    auto mit = res_.methods.find(base_ty);
+    if (mit != res_.methods.end()) {
+      auto fn_it = mit->second.find(callee.ident);
+      if (fn_it != mit->second.end()) {
+        const FuncSig &sig = res_.func_sigs.at(fn_it->second);
+        ResolvedCall rc;
+        rc.kind = CallTargetKind::Method;
+        rc.func_decl = sig.decl_id;
+        rc.target_type = base_ty;
+        rc.receiver = callee.lhs;
+        if (!check_sig_args(sig, rc,
+                            "method '" + types_.format_type(base_ty) + "." +
+                                std::string(interner_.str(callee.ident)) + "'")) {
+          return types_.error_ty();
+        }
+        res_.calls[eid] = std::move(rc);
+        return sig.return_type;
+      }
+    }
+    diags_.error("S0019", callee.span,
+                 "type '" + types_.format_type(base_ty) + "' has no method '" +
+                     std::string(interner_.str(callee.ident)) + "'");
+    return types_.error_ty();
+  }
+
   if (callee.kind != ExprKind::Ident) {
     diags_.error("S0019", callee.span, "indirect calls are not yet supported");
     return types_.error_ty();
@@ -691,12 +856,25 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
     return builtin_ty;
   }
 
-  // Struct / Class positional/labeled constructor
+  // Struct / Class positional/labeled constructor or custom init
   auto tit = res_.named_types.find(name);
   if (tit != res_.named_types.end()) {
     TypeId tid = tit->second;
     const TypeInfo &ti = types_.info(tid);
     if (ti.kind == TypeKind::Struct || ti.kind == TypeKind::Class) {
+      auto init_it = res_.inits.find(tid);
+      if (ti.kind == TypeKind::Class && init_it != res_.inits.end()) {
+        const FuncSig &isig = res_.func_sigs.at(init_it->second);
+        ResolvedCall rc;
+        rc.kind = CallTargetKind::ClassCtor;
+        rc.func_decl = isig.decl_id;
+        rc.target_type = tid;
+        if (!check_sig_args(isig, rc, "initializer for '" + types_.format_type(tid) + "'")) {
+          return types_.error_ty();
+        }
+        res_.calls[eid] = std::move(rc);
+        return tid;
+      }
       if (e.call_args.size() != ti.fields.size()) {
         diags_.error("S0019", e.span,
                      "constructor for '" + types_.format_type(tid) +
@@ -739,37 +917,12 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
                      std::string(interner_.str(name)) +
                      "' requires an 'unsafe' block");
   }
-  if (e.call_args.size() != sig.param_types.size()) {
-    diags_.error("S0019", e.span,
-                 "function '" + std::string(interner_.str(name)) + "' expects " +
-                     std::to_string(sig.param_types.size()) +
-                     " argument(s), found " + std::to_string(e.call_args.size()));
-    return types_.error_ty();
-  }
   ResolvedCall rc;
   rc.kind = CallTargetKind::Function;
   rc.func_decl = sig.decl_id;
-  for (size_t i = 0; i < sig.param_types.size(); ++i) {
-    if (e.call_args[i].label != kInvalidSymbolId &&
-        e.call_args[i].label != sig.param_labels[i]) {
-      diags_.error("S0019", e.call_args[i].span,
-                   "argument label '" +
-                       std::string(interner_.str(e.call_args[i].label)) +
-                       "' does not match parameter '" +
-                       std::string(interner_.str(sig.param_labels[i])) + "'");
-    }
-    ExprId arg_expr = e.call_args[i].value;
-    if (sig.param_ownership[i] == OwnershipMod::Inout) {
-      ExprId target = arg_expr;
-      if (mod_.exprs[arg_expr].kind == ExprKind::Unary &&
-          mod_.exprs[arg_expr].unary_op == UnaryOp::Inout) {
-        target = mod_.exprs[arg_expr].lhs;
-      }
-      synth_expr(target);
-      check_lvalue_mutable(target, e.call_args[i].span);
-    }
-    check_expr(arg_expr, sig.param_types[i]);
-    rc.ordered_args.push_back(arg_expr);
+  if (!check_sig_args(sig, rc,
+                      "function '" + std::string(interner_.str(name)) + "'")) {
+    return types_.error_ty();
   }
   res_.calls[eid] = std::move(rc);
   return sig.return_type;
@@ -815,8 +968,12 @@ TypeId Sema::synth_expr(ExprId eid) {
       break;
     }
     case ExprKind::Self:
-      diags_.error("S0019", e.span, "'self' used outside method context");
-      result = types_.error_ty();
+      if (current_self_ty_ != kInvalidTypeId) {
+        result = current_self_ty_;
+      } else {
+        diags_.error("S0019", e.span, "'self' used outside method context");
+        result = types_.error_ty();
+      }
       break;
     case ExprKind::Unary: {
       if (e.unary_op == UnaryOp::Neg) {
@@ -850,6 +1007,22 @@ TypeId Sema::synth_expr(ExprId eid) {
         check_expr(e.lhs, types_.bool_ty());
         check_expr(e.rhs, types_.bool_ty());
         result = types_.bool_ty();
+        break;
+      }
+      if ((e.binary_op == BinaryOp::Eq || e.binary_op == BinaryOp::Ne) &&
+          mod_.exprs[e.lhs].kind == ExprKind::NilLit) {
+        TypeId rt = synth_expr(e.rhs);
+        if (rt == types_.error_ty()) {
+          result = types_.error_ty();
+        } else if (types_.info(rt).kind != TypeKind::Optional) {
+          diags_.error("S0018", e.span,
+                       "cannot compare 'nil' with non-optional type '" +
+                           types_.format_type(rt) + "'");
+          result = types_.error_ty();
+        } else {
+          res_.expr_types[e.lhs] = rt;
+          result = types_.bool_ty();
+        }
         break;
       }
       // Synthesize LHS first; use LHS type as contextual type for RHS literal
