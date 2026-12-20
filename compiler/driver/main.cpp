@@ -19,6 +19,7 @@
 #include "Sema.h"
 #include "SourceManager.h"
 #include "TypeSystem.h"
+#include "Verifier.h"
 
 extern char **environ;
 
@@ -32,6 +33,7 @@ enum class OutputMode {
   EmitAssembly,
   EmitObject,
   TypecheckOnly,
+  VerifyOnly,
 };
 
 struct CliOptions {
@@ -60,6 +62,7 @@ void print_usage(std::ostream &os) {
      << "  --emit-assembly      Emit native assembly (.s)\n"
      << "  --emit-object        Emit native Mach-O object (.o)\n"
      << "  --typecheck          Run frontend and semantic checks only\n"
+     << "  --verify-only        Run formal verification checks and report obligations\n"
      << "  --target <triple>    LLVM target triple (default: arm64-apple-macosx15.0.0)\n"
      << "  --sdk <path>         Apple SDK sysroot path\n"
      << "  --runtime-lib <path> Path to libawl_runtime.a\n"
@@ -86,6 +89,8 @@ bool parse_args(int argc, char **argv, CliOptions &opts) {
       opts.mode = OutputMode::EmitObject;
     } else if (a == "--typecheck") {
       opts.mode = OutputMode::TypecheckOnly;
+    } else if (a == "--verify-only") {
+      opts.mode = OutputMode::VerifyOnly;
     } else if (a == "-O0") {
       opts.opt_level = 0;
     } else if (a == "-O1") {
@@ -224,6 +229,22 @@ int main(int argc, char **argv) {
       diags.has_errors()) {
     diags.print_all(sm, std::cerr);
     return 1;
+  }
+
+  awl::VerificationReport vrep =
+      awl::verify_module_contracts(ast, sres, interner, types, diags);
+  if (!vrep.all_proved() || diags.has_errors()) {
+    diags.print_all(sm, std::cerr);
+    return 1;
+  }
+
+  if (opts.mode == OutputMode::VerifyOnly) {
+    std::cout << "verified " << vrep.functions_checked << " function(s): "
+              << vrep.obligations_proved << "/" << vrep.obligations_total
+              << " obligation(s) proved, " << vrep.axioms.size()
+              << " explicit unsafe axiom(s)\n"
+              << "boundary: source/IR contracts checked; LLVM backend and foreign calls are unverified\n";
+    return 0;
   }
 
   if (opts.mode == OutputMode::TypecheckOnly) {

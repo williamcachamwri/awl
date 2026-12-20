@@ -6,6 +6,6 @@ target_compile_definitions(awlc PRIVATE
   AWL_DEFAULT_RUNTIME_LIB="$<TARGET_FILE:awl_runtime>"
 )
 target_link_libraries(awlc
-  PRIVATE awl_codegen awl_ownership awl_parser awl_compiler_flags
+  PRIVATE awl_codegen awl_ownership awl_verification awl_parser awl_compiler_flags
 )
 add_dependencies(awlc awl_runtime)

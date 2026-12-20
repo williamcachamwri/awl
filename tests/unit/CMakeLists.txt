@@ -39,3 +39,9 @@ target_link_libraries(awl_runtime_arc_test
   PRIVATE awl_runtime awl_compiler_flags
 )
 add_test(NAME awl_runtime_arc_test COMMAND awl_runtime_arc_test)
+
+add_executable(awl_verification_test verification_test.cpp)
+target_link_libraries(awl_verification_test
+  PRIVATE awl_verification awl_parser awl_compiler_flags
+)
+add_test(NAME awl_verification_test COMMAND awl_verification_test)
