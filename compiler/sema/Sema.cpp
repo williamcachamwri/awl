@@ -270,6 +270,8 @@ void Sema::resolve_single_func_sig(DeclId did, TypeId owner_type) {
   sig.can_throw = d.can_throw;
   if (d.error_type != kInvalidTypeRef) {
     sig.error_type = resolve_type_ref(d.error_type);
+  } else if (d.can_throw) {
+    sig.error_type = types_.i64_ty();
   }
   res_.func_sigs[did] = std::move(sig);
 }
@@ -369,6 +371,10 @@ void Sema::check_func_body(DeclId did) {
 
   current_return_ty_ = sig.return_type;
   current_self_ty_ = sig.owner_type;
+  current_error_ty_ = sig.can_throw ? sig.error_type : kInvalidTypeId;
+  in_do_block_ = false;
+  do_inferred_err_ty_ = kInvalidTypeId;
+  inside_try_ = false;
   in_init_ = sig.is_init;
   in_verified_func_ = has_flag(fn.flags, DeclFlags::Verified);
   in_unsafe_block_ = false;
@@ -404,6 +410,9 @@ void Sema::check_func_body(DeclId did) {
 
   pop_scope();
   current_self_ty_ = kInvalidTypeId;
+  current_error_ty_ = kInvalidTypeId;
+  in_do_block_ = false;
+  inside_try_ = false;
   in_init_ = false;
   in_verified_func_ = false;
 }
@@ -768,6 +777,35 @@ void Sema::check_stmt(StmtId sid, bool &guarantees_return) {
       }
       break;
     }
+    case StmtKind::DoCatch: {
+      TypeId prev_err = current_error_ty_;
+      bool prev_do = in_do_block_;
+      TypeId prev_inferred = do_inferred_err_ty_;
+
+      in_do_block_ = true;
+      current_error_ty_ = kInvalidTypeId;
+      do_inferred_err_ty_ = kInvalidTypeId;
+      bool do_ret = false;
+      check_stmt(s.then_body, do_ret);
+      TypeId caught_ty = (do_inferred_err_ty_ != kInvalidTypeId)
+                             ? do_inferred_err_ty_
+                             : types_.i64_ty();
+      res_.stmt_var_types[sid] = caught_ty;
+
+      current_error_ty_ = prev_err;
+      in_do_block_ = prev_do;
+      do_inferred_err_ty_ = prev_inferred;
+
+      push_scope();
+      if (s.var_name != kInvalidSymbolId && s.var_name != sym_underscore_) {
+        define_local(Binding{s.var_name, caught_ty, false, OwnershipMod::Default, s.span});
+      }
+      bool catch_ret = false;
+      check_stmt(s.else_body, catch_ret);
+      pop_scope();
+      guarantees_return = do_ret && catch_ret;
+      break;
+    }
     case StmtKind::Return: {
       if (defer_depth_ > 0) {
         diags_.error("S0025", s.span, "cannot 'return' out of a 'defer' block");
@@ -845,10 +883,26 @@ void Sema::check_stmt(StmtId sid, bool &guarantees_return) {
       defer_loop_base_ = prev_base;
       break;
     }
-    case StmtKind::Throw:
-      synth_expr(s.value);
+    case StmtKind::Throw: {
+      if (defer_depth_ > 0) {
+        diags_.error("S0025", s.span, "cannot 'throw' out of a 'defer' block");
+      }
+      if (!in_do_block_ && current_error_ty_ == kInvalidTypeId) {
+        diags_.error("S0027", s.span,
+                     "'throw' is only allowed inside a 'throws' function or 'do-catch' block");
+        synth_expr(s.value);
+      } else if (in_do_block_) {
+        if (do_inferred_err_ty_ == kInvalidTypeId) {
+          do_inferred_err_ty_ = synth_expr(s.value);
+        } else {
+          check_expr(s.value, do_inferred_err_ty_);
+        }
+      } else {
+        check_expr(s.value, current_error_ty_);
+      }
       guarantees_return = true;
       break;
+    }
   }
 }
 
@@ -959,6 +1013,35 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
 
   auto check_sig_args = [&](const FuncSig &sig, ResolvedCall &rc,
                             const std::string &display_name) -> bool {
+    if (sig.can_throw) {
+      if (!inside_try_) {
+        diags_.error("S0027", e.span,
+                     "call to throwing " + display_name + " must be marked with 'try'");
+      }
+      if (!in_do_block_ && current_error_ty_ == kInvalidTypeId) {
+        diags_.error("S0027", e.span,
+                     "throwing call to " + display_name +
+                         " is not enclosed in a 'throws' function or 'do-catch' block");
+      } else if (in_do_block_) {
+        if (do_inferred_err_ty_ == kInvalidTypeId) {
+          do_inferred_err_ty_ = sig.error_type;
+        } else if (do_inferred_err_ty_ != sig.error_type &&
+                   sig.error_type != types_.error_ty()) {
+          diags_.error("S0018", e.span,
+                       "mismatched error type in 'do' block: expected '" +
+                           types_.format_type(do_inferred_err_ty_) + "', found '" +
+                           types_.format_type(sig.error_type) + "'");
+        }
+      } else if (current_error_ty_ != sig.error_type &&
+                 sig.error_type != types_.error_ty()) {
+        diags_.error("S0018", e.span,
+                     "thrown error type '" + types_.format_type(sig.error_type) +
+                         "' does not match function error type '" +
+                         types_.format_type(current_error_ty_) + "'");
+      }
+      rc.can_throw = true;
+      rc.error_type = sig.error_type;
+    }
     if (e.call_args.size() != sig.param_types.size()) {
       diags_.error("S0019", e.span,
                    display_name + " expects " +
@@ -966,6 +1049,8 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
                        " argument(s), found " + std::to_string(e.call_args.size()));
       return false;
     }
+    bool saved_try = inside_try_;
+    inside_try_ = false;
     for (size_t i = 0; i < sig.param_types.size(); ++i) {
       SymbolId expected_lbl = sig.param_labels[i];
       if (e.call_args[i].label != kInvalidSymbolId &&
@@ -989,6 +1074,7 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
       check_expr(arg_expr, sig.param_types[i]);
       rc.ordered_args.push_back(arg_expr);
     }
+    inside_try_ = saved_try;
     return true;
   };
 
@@ -1261,8 +1347,13 @@ TypeId Sema::synth_expr(ExprId eid) {
         } else {
           result = t;
         }
+      } else if (e.unary_op == UnaryOp::Try) {
+        bool prev_try = inside_try_;
+        inside_try_ = true;
+        result = synth_expr(e.lhs);
+        inside_try_ = prev_try;
       } else {
-        // borrow / inout / move / try / await preserve operand type
+        // borrow / inout / move / await preserve operand type
         result = synth_expr(e.lhs);
       }
       break;

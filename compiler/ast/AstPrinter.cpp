@@ -267,6 +267,15 @@ void print_stmt(const ModuleAst &m, const StringInterner &in, StmtId id,
         for (StmtId bs : sc.body) print_stmt(m, in, bs, depth + 2, os);
       }
       break;
+    case StmtKind::DoCatch:
+      os << "Do\n";
+      print_stmt(m, in, s.then_body, depth + 1, os);
+      indent(os, depth);
+      os << "Catch";
+      if (s.var_name != kInvalidSymbolId) os << " " << in.str(s.var_name);
+      os << "\n";
+      print_stmt(m, in, s.else_body, depth + 1, os);
+      break;
     case StmtKind::Return:
       os << "Return";
       if (s.value != kInvalidExpr) {

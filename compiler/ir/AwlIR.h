@@ -76,6 +76,7 @@ enum class IrOp : uint8_t {
   EnumPayload,
   CallDirect,
   CallExtern,
+  CallThrowing,
   PrintInt,
   PrintFloat,
   PrintStr,
@@ -88,14 +89,15 @@ enum class IrOp : uint8_t {
 
   // Terminators
   Ret,
+  RetErr,
   Br,
   CondBr,
   Unreachable,
 };
 
 inline bool is_terminator(IrOp op) {
-  return op == IrOp::Ret || op == IrOp::Br || op == IrOp::CondBr ||
-         op == IrOp::Unreachable;
+  return op == IrOp::Ret || op == IrOp::RetErr || op == IrOp::Br ||
+         op == IrOp::CondBr || op == IrOp::Unreachable;
 }
 
 inline bool has_side_effects(IrOp op) {
@@ -118,6 +120,7 @@ inline bool has_side_effects(IrOp op) {
     case IrOp::Release:
     case IrOp::CallDirect:
     case IrOp::CallExtern:
+    case IrOp::CallThrowing:
     case IrOp::PrintInt:
     case IrOp::PrintFloat:
     case IrOp::PrintStr:
@@ -126,6 +129,7 @@ inline bool has_side_effects(IrOp op) {
     case IrOp::AssertCheck:
     case IrOp::AssumeAxiom:
     case IrOp::Ret:
+    case IrOp::RetErr:
     case IrOp::Br:
     case IrOp::CondBr:
     case IrOp::Unreachable:
@@ -169,6 +173,8 @@ struct IrFunction {
   uint32_t flags = 0;
   bool is_extern = false;
   bool is_verified = false;
+  bool can_throw = false;
+  TypeId error_type = kInvalidTypeId;
   std::vector<IrParam> params;
   TypeId return_type = kInvalidTypeId;
   std::vector<IrBlock> blocks;

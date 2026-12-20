@@ -54,3 +54,10 @@ echo "PASS native defer and for-in range loop tests (-O0 and -O2)"
 "$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/enum_switch_e2e.awl" -o "$TMP/enum_switch_O2"
 "$TMP/enum_switch_O2"
 echo "PASS native payload enum and switch tests (-O0 and -O2)"
+
+# 7. Native zero-heap typed throws(E), try, throw, do-catch with defer & ARC cleanup (-O0 and -O2)
+"$AWLC" -O0 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/typed_errors_e2e.awl" -o "$TMP/typed_err_O0"
+"$TMP/typed_err_O0"
+"$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/typed_errors_e2e.awl" -o "$TMP/typed_err_O2"
+"$TMP/typed_err_O2"
+echo "PASS native typed throws(E) and do-catch tests (-O0 and -O2)"

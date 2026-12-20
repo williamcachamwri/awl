@@ -147,6 +147,7 @@ enum class StmtKind : uint8_t {
   While,
   ForIn,
   Switch,
+  DoCatch,
   Return,
   Throw,
   Break,

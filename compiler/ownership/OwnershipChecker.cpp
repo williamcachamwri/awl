@@ -408,6 +408,19 @@ class FuncOwnershipChecker {
         if (has_joined) state = std::move(joined);
         break;
       }
+      case StmtKind::DoCatch: {
+        StateMap do_state = state;
+        check_stmt(s.then_body, do_state);
+        StateMap catch_state = state;
+        if (s.var_name != kInvalidSymbolId) {
+          TypeId et = sema_.stmt_var_types[sid];
+          catch_state[s.var_name] =
+              LocalInfo{et, types_.is_noncopyable(et), BindingState::Init, SourceSpan{}};
+        }
+        check_stmt(s.else_body, catch_state);
+        state = join_states(do_state, catch_state);
+        break;
+      }
       case StmtKind::Return: {
         if (s.value != kInvalidExpr) {
           TypeId ret_expr_ty = sema_.expr_types[s.value];
@@ -440,6 +453,7 @@ class FuncOwnershipChecker {
       case StmtKind::Break:
       case StmtKind::Continue:
       case StmtKind::Throw:
+        if (s.value != kInvalidExpr) check_expr(s.value, state, true);
         break;
     }
   }

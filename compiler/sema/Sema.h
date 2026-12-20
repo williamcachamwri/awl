@@ -30,6 +30,8 @@ struct ResolvedCall {
   TypeId target_type = kInvalidTypeId;
   ExprId receiver = kInvalidExpr;
   uint32_t variant_tag = 0;
+  bool can_throw = false;
+  TypeId error_type = kInvalidTypeId;
   // Reordered argument ExprIds matching callee parameter order
   std::vector<ExprId> ordered_args;
 };
@@ -112,6 +114,10 @@ class Sema {
   std::vector<std::unordered_map<SymbolId, Binding>> scopes_;
   TypeId current_return_ty_ = kInvalidTypeId;
   TypeId current_self_ty_ = kInvalidTypeId;
+  TypeId current_error_ty_ = kInvalidTypeId;
+  TypeId do_inferred_err_ty_ = kInvalidTypeId;
+  bool in_do_block_ = false;
+  bool inside_try_ = false;
   bool in_init_ = false;
   bool in_verified_func_ = false;
   bool in_unsafe_block_ = false;

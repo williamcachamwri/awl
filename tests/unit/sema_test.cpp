@@ -228,4 +228,52 @@ AWL_TEST(sema_payload_enums_and_exhaustive_switch) {
   }
 }
 
+AWL_TEST(sema_typed_throws_try_and_do_catch) {
+  SourceManager sm;
+  StringInterner interner;
+  TypeRegistry types(interner);
+
+  {
+    DiagnosticEngine d;
+    run_sema(
+        "enum Err { case bad(Int64) }\n"
+        "func fail(x: Int64) throws(Err) -> Int64 {\n"
+        "  if x < 0 { throw Err.bad(x) }\n"
+        "  return x\n"
+        "}\n"
+        "func caller() -> Int64 {\n"
+        "  do {\n"
+        "    return try fail(x: -1)\n"
+        "  } catch e {\n"
+        "    switch e { case .bad(let v): return v }\n"
+        "  }\n"
+        "}\n",
+        sm, interner, d, types);
+    AWL_CHECK(!d.has_errors());
+  }
+  {
+    // Missing 'try' must fail with S0027
+    DiagnosticEngine d;
+    run_sema(
+        "enum Err { case bad }\n"
+        "func f() throws(Err) -> Int { return 1 }\n"
+        "func g() throws(Err) -> Int { return f() }\n",
+        sm, interner, d, types);
+    AWL_CHECK(d.has_errors());
+    AWL_CHECK(d.format_all(sm).find("S0027") != std::string::npos);
+  }
+  {
+    // Mismatched typed error must fail with S0018
+    DiagnosticEngine d;
+    run_sema(
+        "enum E1 { case a }\n"
+        "enum E2 { case b }\n"
+        "func f() throws(E1) -> Int { throw E1.a }\n"
+        "func g() throws(E2) -> Int { return try f() }\n",
+        sm, interner, d, types);
+    AWL_CHECK(d.has_errors());
+    AWL_CHECK(d.format_all(sm).find("S0018") != std::string::npos);
+  }
+}
+
 int main() { return awl::test::run_all_tests(); }

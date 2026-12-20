@@ -1,0 +1,98 @@
+extern func awl_debug_live_objects() -> UInt64;
+
+enum ParseError {
+  case empty
+  case invalidDigit(Int64)
+  case overflow
+}
+
+final class Resource {
+  var id: Int64
+  var cleaned: Int64
+  init(id: Int64) {
+    self.id = id
+    self.cleaned = 0
+  }
+}
+
+func parseDigit(c: Int64) throws(ParseError) -> Int64 {
+  if c < 0 {
+    throw ParseError.empty
+  }
+  if c > 9 {
+    throw ParseError.invalidDigit(c)
+  }
+  return c
+}
+
+func parsePair(a: Int64, b: Int64, tracker: borrow Resource) throws(ParseError) -> Int64 {
+  // Allocate an owned class object and register a defer; both MUST clean up on throw!
+  let temp = Resource(id: 99)
+  defer { tracker.cleaned += 1 }
+  let d1 = try parseDigit(c: a)
+  let d2 = try parseDigit(c: b)
+  assert temp.id == 99
+  if d1 == 9 && d2 == 9 {
+    throw ParseError.overflow
+  }
+  return d1 * 10 + d2
+}
+
+func runErrorTests() {
+  let tracker = Resource(id: 1)
+
+  // Happy path
+  var ok_val: Int64 = -1
+  do {
+    ok_val = try parsePair(a: 4, b: 2, tracker: borrow tracker)
+  } catch {
+    assert false
+  }
+  assert ok_val == 42
+  assert tracker.cleaned == 1
+
+  // Error path 1: invalidDigit(17) propagated through parsePair
+  var caught_code: Int64 = 0
+  do {
+    let _v = try parsePair(a: 3, b: 17, tracker: borrow tracker)
+    assert false
+  } catch err {
+    switch err {
+      case .empty:
+        caught_code = 1
+      case .invalidDigit(let bad):
+        caught_code = bad
+      case .overflow:
+        caught_code = 3
+    }
+  }
+  assert caught_code == 17
+  assert tracker.cleaned == 2
+
+  // Error path 2: direct throw ParseError.overflow
+  var caught_ovf: Int64 = 0
+  do {
+    let _v = try parsePair(a: 9, b: 9, tracker: borrow tracker)
+    assert false
+  } catch err {
+    switch err {
+      case .overflow:
+        caught_ovf = 999
+      default:
+        caught_ovf = -1
+    }
+  }
+  assert caught_ovf == 999
+  assert tracker.cleaned == 3
+}
+
+func main() -> Int32 {
+  runErrorTests()
+  var live: UInt64 = 99
+  unsafe {
+    live = awl_debug_live_objects()
+  }
+  // Zero leaks even across multiple thrown error frames!
+  assert live == 0
+  return 0
+}

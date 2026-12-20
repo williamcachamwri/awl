@@ -58,6 +58,7 @@ class Parser {
   StmtId parse_while_stmt();
   StmtId parse_for_stmt();
   StmtId parse_switch_stmt();
+  StmtId parse_do_catch_stmt();
   StmtId parse_return_stmt();
 
   ExprId parse_expr(int min_bp = 1);

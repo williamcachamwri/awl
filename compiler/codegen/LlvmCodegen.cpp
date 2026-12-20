@@ -219,12 +219,25 @@ class LlvmEmitter {
           ptypes.push_back(lower_type(p.type));
         }
       }
+      if (fn.can_throw) {
+        ptypes.push_back(llvm::PointerType::getUnqual(ctx_));
+      }
       llvm::Type *rty = lower_type(fn.return_type);
+      if (fn.can_throw) {
+        llvm::Type *i1_ty = llvm::Type::getInt1Ty(ctx_);
+        if (fn.return_type == types_.void_ty()) {
+          rty = i1_ty;
+        } else {
+          llvm::StructType *st = llvm::StructType::get(ctx_, {i1_ty, rty});
+          throw_ret_tys_[fn.link_name] = st;
+          rty = st;
+        }
+      }
       std::string sym = (fn.link_name == "main") ? "awl_user_main" : fn.link_name;
       llvm::FunctionType *fty = llvm::FunctionType::get(rty, ptypes, false);
       llvm::Function *lf = llvm::Function::Create(
           fty, llvm::Function::ExternalLinkage, sym, mod_);
-      if (fn.return_type == types_.bool_ty()) {
+      if (!fn.can_throw && fn.return_type == types_.bool_ty()) {
         lf->addRetAttr(llvm::Attribute::ZExt);
       }
       if (has_flag(fn.flags, DeclFlags::NoInline)) {
@@ -638,6 +651,29 @@ class LlvmEmitter {
             res = builder_.CreateCall(callee, args);
             break;
           }
+          case IrOp::CallThrowing: {
+            llvm::Function *callee = funcs_.at(inst.callee_name);
+            bool has_ret = (inst.aux_index != 0);
+            llvm::Value *err_slot = vals[inst.operands[0]];
+            llvm::Value *ret_slot = has_ret ? vals[inst.operands[1]] : nullptr;
+            size_t arg_start = has_ret ? 2 : 1;
+            std::vector<llvm::Value *> args;
+            args.reserve(inst.operands.size() - arg_start + 1);
+            for (size_t ai = arg_start; ai < inst.operands.size(); ++ai) {
+              args.push_back(vals[inst.operands[ai]]);
+            }
+            args.push_back(err_slot);
+            llvm::Value *call_res = builder_.CreateCall(callee, args);
+            if (has_ret) {
+              llvm::Value *is_err = builder_.CreateExtractValue(call_res, 0);
+              llvm::Value *rv = builder_.CreateExtractValue(call_res, 1);
+              builder_.CreateStore(rv, ret_slot);
+              res = is_err;
+            } else {
+              res = call_res;
+            }
+            break;
+          }
           case IrOp::PrintInt:
             builder_.CreateCall(print_i64_, {vals[inst.operands[0]]});
             break;
@@ -679,9 +715,37 @@ class LlvmEmitter {
           case IrOp::Drop:
             break;
           case IrOp::Ret:
-            if (inst.operands.empty()) builder_.CreateRetVoid();
-            else builder_.CreateRet(vals[inst.operands[0]]);
+            if (fn.can_throw) {
+              llvm::Value *ok_flag = llvm::ConstantInt::getFalse(ctx_);
+              if (fn.return_type == types_.void_ty()) {
+                builder_.CreateRet(ok_flag);
+              } else {
+                llvm::StructType *st = throw_ret_tys_.at(fn.link_name);
+                llvm::Value *agg = llvm::PoisonValue::get(st);
+                agg = builder_.CreateInsertValue(agg, ok_flag, 0);
+                agg = builder_.CreateInsertValue(agg, vals[inst.operands[0]], 1);
+                builder_.CreateRet(agg);
+              }
+            } else if (inst.operands.empty()) {
+              builder_.CreateRetVoid();
+            } else {
+              builder_.CreateRet(vals[inst.operands[0]]);
+            }
             break;
+          case IrOp::RetErr: {
+            llvm::Value *err_out = lf->getArg(lf->arg_size() - 1);
+            builder_.CreateStore(vals[inst.operands[0]], err_out);
+            llvm::Value *err_flag = llvm::ConstantInt::getTrue(ctx_);
+            if (fn.return_type == types_.void_ty()) {
+              builder_.CreateRet(err_flag);
+            } else {
+              llvm::StructType *st = throw_ret_tys_.at(fn.link_name);
+              llvm::Value *agg = llvm::PoisonValue::get(st);
+              agg = builder_.CreateInsertValue(agg, err_flag, 0);
+              builder_.CreateRet(agg);
+            }
+            break;
+          }
           case IrOp::Br:
             builder_.CreateBr(bbs[inst.target_bb]);
             break;
@@ -722,6 +786,7 @@ class LlvmEmitter {
   std::unordered_map<TypeId, llvm::StructType *> class_tys_;
   std::unordered_map<TypeId, llvm::StructType *> enum_tys_;
   std::unordered_map<TypeId, llvm::GlobalVariable *> class_descs_;
+  std::unordered_map<std::string, llvm::StructType *> throw_ret_tys_;
   std::unordered_map<std::string, llvm::Function *> funcs_;
 };
 

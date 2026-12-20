@@ -785,6 +785,23 @@ StmtId Parser::parse_switch_stmt() {
   return mod_.add_stmt(std::move(s));
 }
 
+StmtId Parser::parse_do_catch_stmt() {
+  DepthGuard dg(*this);
+  if (!dg.ok) return kInvalidStmt;
+  SourceSpan start = advance().span(file_id_);  // do
+  Stmt s;
+  s.kind = StmtKind::DoCatch;
+  s.span = start;
+  s.then_body = parse_block();
+  expect(TokenKind::KwCatch, "'catch'");
+  if (check(TokenKind::Identifier)) {
+    s.var_name = advance().symbol;
+  }
+  s.else_body = parse_block();
+  s.span.end = peek().offset;
+  return mod_.add_stmt(std::move(s));
+}
+
 StmtId Parser::parse_return_stmt() {
   SourceSpan start = advance().span(file_id_);  // return
   Stmt s;
@@ -809,6 +826,7 @@ StmtId Parser::parse_stmt() {
   if (check(TokenKind::KwWhile)) return parse_while_stmt();
   if (check(TokenKind::KwFor)) return parse_for_stmt();
   if (check(TokenKind::KwSwitch)) return parse_switch_stmt();
+  if (check(TokenKind::KwDo)) return parse_do_catch_stmt();
   if (check(TokenKind::KwReturn)) return parse_return_stmt();
   if (check(TokenKind::KwBreak)) {
     Stmt s;

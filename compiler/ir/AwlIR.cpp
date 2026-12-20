@@ -64,6 +64,7 @@ const char *op_name(IrOp op) {
     case IrOp::EnumPayload: return "enum_payload";
     case IrOp::CallDirect: return "call_direct";
     case IrOp::CallExtern: return "call_extern";
+    case IrOp::CallThrowing: return "call_throwing";
     case IrOp::PrintInt: return "print_int";
     case IrOp::PrintFloat: return "print_float";
     case IrOp::PrintStr: return "print_str";
@@ -73,6 +74,7 @@ const char *op_name(IrOp op) {
     case IrOp::AssertCheck: return "assert_check";
     case IrOp::AssumeAxiom: return "assume_axiom";
     case IrOp::Ret: return "ret";
+    case IrOp::RetErr: return "ret_err";
     case IrOp::Br: return "br";
     case IrOp::CondBr: return "cond_br";
     case IrOp::Unreachable: return "unreachable";
@@ -147,6 +149,13 @@ class IrLowerer {
   struct LoopTargets {
     BlockId header = kInvalidBlock;
     BlockId exit = kInvalidBlock;
+    size_t scope_depth = 0;
+  };
+
+  struct CatchTarget {
+    BlockId catch_bb = kInvalidBlock;
+    ValueId err_slot = kInvalidValue;
+    TypeId err_type = kInvalidTypeId;
     size_t scope_depth = 0;
   };
 
@@ -344,6 +353,8 @@ class IrLowerer {
     fn.flags = d.flags;
     fn.is_extern = has_flag(d.flags, DeclFlags::Extern) || d.body == kInvalidStmt;
     fn.is_verified = has_flag(d.flags, DeclFlags::Verified);
+    fn.can_throw = sig.can_throw;
+    fn.error_type = sig.error_type;
     fn.return_type = sig.return_type;
     fn.span = d.span;
 
@@ -360,6 +371,7 @@ class IrLowerer {
     fn_ = &fn;
     scopes_.clear();
     loops_.clear();
+    catch_stack_.clear();
     stmt_temps_.clear();
     self_slot_ = LocalSlot{};
     cur_bb_ = fn.new_block("entry");
@@ -558,6 +570,10 @@ class IrLowerer {
       return lower_owned_expr(e.lhs, target_ty);
     }
 
+    if (e.kind == ExprKind::Unary && e.unary_op == UnaryOp::Try) {
+      return lower_owned_expr(e.lhs, target_ty);
+    }
+
     // Call producing an ARC value already returns +1 owned.
     if (e.kind == ExprKind::Call) {
       ValueId v = lower_call_raw(e, eid);
@@ -568,6 +584,40 @@ class IrLowerer {
     ValueId v = lower_expr(eid);
     emit_retain(v, ety, e.span);
     return coerce_niche(v, ety, target_ty, e.span);
+  }
+
+  void emit_throw_value(ValueId err_v, TypeId err_ty, SourceSpan sp) {
+    if (cur_terminated()) return;
+    // Release any pending statement temporaries along the error path without
+    // clearing stmt_temps_ for sibling normal paths.
+    for (auto it = stmt_temps_.rbegin(); it != stmt_temps_.rend(); ++it) {
+      emit_release(it->first, it->second, sp);
+    }
+    if (!catch_stack_.empty()) {
+      const CatchTarget ct = catch_stack_.back();
+      IrInst st;
+      st.op = IrOp::Store;
+      st.type = err_ty;
+      st.operands = {ct.err_slot, err_v};
+      st.span = sp;
+      emit(std::move(st));
+
+      emit_scope_releases(ct.scope_depth, sp);
+      IrInst br;
+      br.op = IrOp::Br;
+      br.type = types_.void_ty();
+      br.target_bb = ct.catch_bb;
+      br.span = sp;
+      emit(std::move(br));
+    } else {
+      emit_scope_releases(0, sp);
+      IrInst re;
+      re.op = IrOp::RetErr;
+      re.type = err_ty;
+      re.operands = {err_v};
+      re.span = sp;
+      emit(std::move(re));
+    }
   }
 
   void lower_stmt(StmtId sid) {
@@ -1304,6 +1354,66 @@ class IrLowerer {
         }
         break;
       }
+      case StmtKind::DoCatch: {
+        TypeId err_ty = sema_.stmt_var_types[sid];
+        ValueId err_slot = fn_->new_value(err_ty);
+        IrInst alloc;
+        alloc.op = IrOp::Alloca;
+        alloc.result = err_slot;
+        alloc.type = err_ty;
+        alloc.span = s.span;
+        emit(std::move(alloc));
+
+        BlockId catch_bb = fn_->new_block("catch_bb");
+        BlockId merge_bb = fn_->new_block("docatch_merge");
+
+        catch_stack_.push_back(CatchTarget{catch_bb, err_slot, err_ty, scopes_.size()});
+        lower_stmt(s.then_body);
+        catch_stack_.pop_back();
+
+        bool reaches_merge = false;
+        if (!cur_terminated()) {
+          reaches_merge = true;
+          IrInst br;
+          br.op = IrOp::Br;
+          br.type = types_.void_ty();
+          br.target_bb = merge_bb;
+          br.span = s.span;
+          emit(std::move(br));
+        }
+
+        cur_bb_ = catch_bb;
+        push_scope();
+        if (s.var_name != kInvalidSymbolId && interner_.str(s.var_name) != "_") {
+          bool owned = is_arc(err_ty);
+          LocalSlot ls{err_slot, err_ty, false, owned};
+          scopes_.back().locals[s.var_name] = ls;
+          if (owned) scopes_.back().owned_arc_slots.push_back(ls);
+        } else if (is_arc(err_ty)) {
+          scopes_.back().owned_arc_slots.push_back(LocalSlot{err_slot, err_ty, false, true});
+        }
+        lower_stmt(s.else_body);
+        pop_scope(s.span);
+        if (!cur_terminated()) {
+          reaches_merge = true;
+          IrInst br;
+          br.op = IrOp::Br;
+          br.type = types_.void_ty();
+          br.target_bb = merge_bb;
+          br.span = s.span;
+          emit(std::move(br));
+        }
+
+        cur_bb_ = merge_bb;
+        if (!reaches_merge) {
+          IrInst u;
+          u.op = IrOp::Unreachable;
+          u.type = types_.void_ty();
+          u.span = s.span;
+          emit(std::move(u));
+        }
+        break;
+      }
       case StmtKind::Break: {
         if (!loops_.empty()) {
           emit_scope_releases(loops_.back().scope_depth, s.span);
@@ -1474,8 +1584,13 @@ class IrLowerer {
           scopes_.back().defers.push_back(s.then_body);
         }
         break;
-      case StmtKind::Throw:
+      case StmtKind::Throw: {
+        TypeId ety = sema_.expr_types[s.value];
+        ValueId ev = is_arc(ety) ? lower_owned_expr(s.value, ety) : lower_expr(s.value);
+        emit_throw_value(ev, ety, s.span);
+        stmt_temps_.clear();
         break;
+      }
     }
   }
 
@@ -1654,6 +1769,78 @@ class IrLowerer {
         args.push_back(lower_call_arg(rc.ordered_args[i], sig.param_types[i],
                                       sig.param_ownership[i], e.span));
       }
+      if (rc.can_throw) {
+        TypeId err_ty = rc.error_type;
+        ValueId err_slot = fn_->new_value(err_ty);
+        IrInst ea;
+        ea.op = IrOp::Alloca;
+        ea.result = err_slot;
+        ea.type = err_ty;
+        ea.span = e.span;
+        emit(std::move(ea));
+
+        bool has_ret = (sig.return_type != types_.void_ty());
+        ValueId ret_slot = kInvalidValue;
+        if (has_ret) {
+          ret_slot = fn_->new_value(sig.return_type);
+          IrInst ra;
+          ra.op = IrOp::Alloca;
+          ra.result = ret_slot;
+          ra.type = sig.return_type;
+          ra.span = e.span;
+          emit(std::move(ra));
+        }
+
+        std::vector<ValueId> ops;
+        ops.push_back(err_slot);
+        if (has_ret) ops.push_back(ret_slot);
+        for (ValueId a : args) ops.push_back(a);
+
+        ValueId threw = fn_->new_value(types_.bool_ty());
+        IrInst call;
+        call.op = IrOp::CallThrowing;
+        call.result = threw;
+        call.type = types_.bool_ty();
+        call.aux_index = has_ret ? 1u : 0u;
+        call.callee_name = sig.link_name;
+        call.operands = std::move(ops);
+        call.span = e.span;
+        emit(std::move(call));
+
+        BlockId err_bb = fn_->new_block("try_err");
+        BlockId ok_bb = fn_->new_block("try_ok");
+        IrInst cbr;
+        cbr.op = IrOp::CondBr;
+        cbr.type = types_.void_ty();
+        cbr.operands = {threw};
+        cbr.target_bb = err_bb;
+        cbr.else_bb = ok_bb;
+        cbr.span = e.span;
+        emit(std::move(cbr));
+
+        cur_bb_ = err_bb;
+        ValueId ev = fn_->new_value(err_ty);
+        IrInst eld;
+        eld.op = IrOp::Load;
+        eld.result = ev;
+        eld.type = err_ty;
+        eld.operands = {err_slot};
+        eld.span = e.span;
+        emit(std::move(eld));
+        emit_throw_value(ev, err_ty, e.span);
+
+        cur_bb_ = ok_bb;
+        if (!has_ret) return kInvalidValue;
+        ValueId rv = fn_->new_value(sig.return_type);
+        IrInst rld;
+        rld.op = IrOp::Load;
+        rld.result = rv;
+        rld.type = sig.return_type;
+        rld.operands = {ret_slot};
+        rld.span = e.span;
+        emit(std::move(rld));
+        return rv;
+      }
       ValueId r = (sig.return_type == types_.void_ty())
                       ? kInvalidValue
                       : fn_->new_value(sig.return_type);
@@ -1761,7 +1948,8 @@ class IrLowerer {
           emit(std::move(mv));
           return r;
         }
-        if (e.unary_op == UnaryOp::Borrow || e.unary_op == UnaryOp::Inout) {
+        if (e.unary_op == UnaryOp::Borrow || e.unary_op == UnaryOp::Inout ||
+            e.unary_op == UnaryOp::Try) {
           return lower_expr(e.lhs);
         }
         if (e.unary_op == UnaryOp::Neg && mod_.exprs[e.lhs].kind == ExprKind::IntLit &&
@@ -1974,6 +2162,7 @@ class IrLowerer {
   LocalSlot self_slot_;
   std::vector<ScopeFrame> scopes_;
   std::vector<LoopTargets> loops_;
+  std::vector<CatchTarget> catch_stack_;
   std::vector<std::pair<ValueId, TypeId>> stmt_temps_;
 };
 
@@ -2106,7 +2295,8 @@ void print_ir(const IrModule &ir, const TypeRegistry &types, std::ostream &os) {
         else if (i.op == IrOp::ConstBool) os << " " << (i.bool_imm ? "true" : "false");
         else if (i.op == IrOp::ConstString) os << " str#" << i.aux_index;
         else if (i.op == IrOp::Param) os << " #" << i.aux_index;
-        else if (i.op == IrOp::CallDirect || i.op == IrOp::CallExtern) {
+        else if (i.op == IrOp::CallDirect || i.op == IrOp::CallExtern ||
+                 i.op == IrOp::CallThrowing) {
           os << " @" << i.callee_name;
         }
         for (size_t k = 0; k < i.operands.size(); ++k) {
