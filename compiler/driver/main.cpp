@@ -53,6 +53,7 @@ struct CliOptions {
   std::vector<std::string> extra_objects;
   int opt_level = 0;
   unsigned jobs = 0;  // 0 = auto
+  bool emit_debug_info = false;
   bool link_objc = false;
   OutputMode mode = OutputMode::Executable;
   bool show_version = false;
@@ -64,6 +65,7 @@ void print_usage(std::ostream &os) {
      << "Options:\n"
      << "  --version                  Print compiler version\n"
      << "  -o <path>                  Output file path\n"
+     << "  -g                         Emit DWARF debug info (and .dSYM for executables)\n"
      << "  -O0|-O1|-O2|-O3            Optimization level (default: -O0)\n"
      << "  -j <N>                     Parallel worker threads for multi-file builds\n"
      << "  --incremental-cache <dir>  Interface-hash incremental object cache directory\n"
@@ -103,6 +105,8 @@ bool parse_args(int argc, char **argv, CliOptions &opts) {
       opts.mode = OutputMode::TypecheckOnly;
     } else if (a == "--verify-only") {
       opts.mode = OutputMode::VerifyOnly;
+    } else if (a == "-g") {
+      opts.emit_debug_info = true;
     } else if (a == "-O0") {
       opts.opt_level = 0;
     } else if (a == "-O1") {
@@ -384,6 +388,7 @@ int run_subprocess(const std::vector<std::string> &args) {
 
 bool compile_buffer_to_object(const std::string &display_name,
                               const std::string &combined_source,
+                              uint32_t debug_line_offset,
                               const CliOptions &opts,
                               const std::string &obj_path,
                               std::string &err_out) {
@@ -445,6 +450,9 @@ bool compile_buffer_to_object(const std::string &display_name,
   cg_opts.opt_level = opts.opt_level;
   cg_opts.emit = awl::EmitKind::Object;
   cg_opts.output_path = obj_path;
+  cg_opts.emit_debug_info = opts.emit_debug_info;
+  cg_opts.source_manager = &sm;
+  cg_opts.debug_line_offset = debug_line_offset;
   if (!awl::generate_code(ir, types, cg_opts, diags)) {
     err_out = diags.format_all(sm);
     return false;
@@ -548,6 +556,7 @@ int run_multifile_build(const CliOptions &opts, const char *argv0) {
   mod_ih.update("awlc-0.1.0");
   mod_ih.update(opts.target_triple);
   mod_ih.update(std::to_string(opts.opt_level));
+  mod_ih.update(opts.emit_debug_info ? "g1" : "g0");
   for (const auto &u : units) {
     mod_ih.update(u.iface_hash);
   }
@@ -602,10 +611,15 @@ int run_multifile_build(const CliOptions &opts, const char *argv0) {
   auto compile_one = [&](size_t idx) {
     std::string combined;
     combined.reserve(units[idx].content.size() + 4096);
+    uint32_t prefix_lines = 0;
     for (size_t j = 0; j < n; ++j) {
       if (j != idx && !units[j].iface_src.empty()) {
+        for (char ch : units[j].iface_src) {
+          if (ch == '\n') ++prefix_lines;
+        }
         combined += units[j].iface_src;
         combined.push_back('\n');
+        ++prefix_lines;
       }
     }
     combined += units[idx].content;
@@ -614,7 +628,8 @@ int run_multifile_build(const CliOptions &opts, const char *argv0) {
     std::string tmp_write =
         use_cache ? (target_obj + ".tmp." + std::to_string(getpid())) : target_obj;
     std::string err;
-    if (!compile_buffer_to_object(units[idx].path, combined, opts, tmp_write, err)) {
+    if (!compile_buffer_to_object(units[idx].path, combined, prefix_lines, opts,
+                                  tmp_write, err)) {
       std::lock_guard<std::mutex> lk(err_mu);
       if (first_err.empty()) first_err = std::move(err);
       failed.store(true);
@@ -678,6 +693,9 @@ int run_multifile_build(const CliOptions &opts, const char *argv0) {
 
   std::string out_exe = opts.output_path.empty() ? "a.out" : opts.output_path;
   int link_rc = link_objects(opts, argv0, objects, out_exe);
+  if (link_rc == 0 && opts.emit_debug_info) {
+    (void)run_subprocess({"/usr/bin/dsymutil", out_exe, "-o", out_exe + ".dSYM"});
+  }
   for (const auto &p : temp_objects_to_remove) {
     std::error_code ec;
     fs::remove(p, ec);
@@ -800,6 +818,8 @@ int main(int argc, char **argv) {
   awl::CodegenOptions cg_opts;
   cg_opts.target_triple = opts.target_triple;
   cg_opts.opt_level = opts.opt_level;
+  cg_opts.emit_debug_info = opts.emit_debug_info;
+  cg_opts.source_manager = &sm;
 
   if (opts.mode == OutputMode::EmitLlvm) {
     cg_opts.emit = awl::EmitKind::LlvmIr;
@@ -845,6 +865,9 @@ int main(int argc, char **argv) {
   }
 
   int link_rc = link_objects(opts, argv[0], {tmp_obj}, out_exe);
+  if (link_rc == 0 && opts.emit_debug_info) {
+    (void)run_subprocess({"/usr/bin/dsymutil", out_exe, "-o", out_exe + ".dSYM"});
+  }
   std::error_code rm_ec;
   std::filesystem::remove(tmp_obj, rm_ec);
   if (link_rc != 0) {

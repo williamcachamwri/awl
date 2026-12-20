@@ -1,5 +1,8 @@
 #include "LlvmCodegen.h"
 
+#include <llvm/BinaryFormat/Dwarf.h>
+#include <llvm/IR/DIBuilder.h>
+#include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
@@ -17,7 +20,9 @@
 #include <llvm/TargetParser/Triple.h>
 
 #include <algorithm>
+#include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 
@@ -37,10 +42,14 @@ void ensure_llvm_targets_initialized() {
 class LlvmEmitter {
  public:
   LlvmEmitter(llvm::LLVMContext &ctx, llvm::Module &mod,
-              const IrModule &ir, const TypeRegistry &types)
-      : ctx_(ctx), mod_(mod), ir_(ir), types_(types), builder_(ctx) {}
+              const IrModule &ir, const TypeRegistry &types,
+              const CodegenOptions &opts)
+      : ctx_(ctx), mod_(mod), ir_(ir), types_(types), opts_(opts), builder_(ctx) {}
 
   bool emit_module() {
+    if (opts_.emit_debug_info) {
+      init_debug_info();
+    }
     declare_runtime_helpers();
     build_struct_types();
     build_class_types();
@@ -52,13 +61,120 @@ class LlvmEmitter {
         if (!emit_function(fn)) return false;
       }
     }
+    builder_.SetCurrentDebugLocation(llvm::DebugLoc());
     if (!ir_.objc_classes.empty()) {
       emit_objc_class_metadata();
+    }
+    if (dib_) {
+      dib_->finalize();
     }
     return true;
   }
 
  private:
+  void init_debug_info() {
+    mod_.addModuleFlag(llvm::Module::Warning, "Dwarf Version", 4);
+    mod_.addModuleFlag(llvm::Module::Warning, "Debug Info Version",
+                       llvm::DEBUG_METADATA_VERSION);
+    dib_ = std::make_unique<llvm::DIBuilder>(mod_);
+
+    std::string fname = opts_.source_filename;
+    std::string fdir = opts_.source_directory;
+    if (fname.empty() && opts_.source_manager &&
+        opts_.source_manager->file_count() > 0) {
+      if (const SourceFile *sf = opts_.source_manager->get_file(0)) {
+        std::filesystem::path p(sf->path);
+        std::error_code ec;
+        std::filesystem::path abs_p = std::filesystem::absolute(p, ec);
+        if (!ec) p = abs_p;
+        fname = p.filename().string();
+        fdir = p.parent_path().string();
+      }
+    }
+    if (fname.empty()) fname = "module.awl";
+    if (fdir.empty()) {
+      std::error_code ec;
+      fdir = std::filesystem::current_path(ec).string();
+    }
+    di_file_ = dib_->createFile(fname, fdir);
+    di_cu_ = dib_->createCompileUnit(
+        llvm::DISourceLanguageName(static_cast<uint16_t>(llvm::dwarf::DW_LANG_C99)),
+        di_file_, "awlc 0.1.0-alpha", opts_.opt_level > 0, "", 0);
+  }
+
+  LineColumn resolve_line_col(SourceSpan sp, uint32_t fallback_line = 1) const {
+    if (opts_.source_manager && sp.is_valid()) {
+      LineColumn lc = opts_.source_manager->line_column(sp.file_id, sp.begin);
+      if (opts_.debug_line_offset > 0) {
+        lc.line = (lc.line > opts_.debug_line_offset)
+                      ? (lc.line - opts_.debug_line_offset)
+                      : 1u;
+      }
+      if (lc.line == 0) lc.line = 1;
+      if (lc.column == 0) lc.column = 1;
+      return lc;
+    }
+    return LineColumn{fallback_line > 0 ? fallback_line : 1u, 1u};
+  }
+
+  llvm::DIType *lower_di_type(TypeId tid) {
+    if (!dib_) return nullptr;
+    auto it = di_types_.find(tid);
+    if (it != di_types_.end()) return it->second;
+    const TypeInfo &ti = types_.info(tid);
+    llvm::DIType *res = nullptr;
+    switch (ti.kind) {
+      case TypeKind::Void:
+        res = nullptr;
+        break;
+      case TypeKind::Bool:
+        res = dib_->createBasicType("Bool", 8, llvm::dwarf::DW_ATE_boolean);
+        break;
+      case TypeKind::Int8:
+        res = dib_->createBasicType("Int8", 8, llvm::dwarf::DW_ATE_signed);
+        break;
+      case TypeKind::Int16:
+        res = dib_->createBasicType("Int16", 16, llvm::dwarf::DW_ATE_signed);
+        break;
+      case TypeKind::Int32:
+        res = dib_->createBasicType("Int32", 32, llvm::dwarf::DW_ATE_signed);
+        break;
+      case TypeKind::Int64:
+        res = dib_->createBasicType("Int", 64, llvm::dwarf::DW_ATE_signed);
+        break;
+      case TypeKind::UInt8:
+        res = dib_->createBasicType("UInt8", 8, llvm::dwarf::DW_ATE_unsigned);
+        break;
+      case TypeKind::UInt16:
+        res = dib_->createBasicType("UInt16", 16, llvm::dwarf::DW_ATE_unsigned);
+        break;
+      case TypeKind::UInt32:
+        res = dib_->createBasicType("UInt32", 32, llvm::dwarf::DW_ATE_unsigned);
+        break;
+      case TypeKind::UInt64:
+        res = dib_->createBasicType("UInt", 64, llvm::dwarf::DW_ATE_unsigned);
+        break;
+      case TypeKind::Float32:
+        res = dib_->createBasicType("Float32", 32, llvm::dwarf::DW_ATE_float);
+        break;
+      case TypeKind::Float64:
+        res = dib_->createBasicType("Float64", 64, llvm::dwarf::DW_ATE_float);
+        break;
+      case TypeKind::RawPtr:
+      case TypeKind::ObjCId:
+      case TypeKind::Class:
+        res = dib_->createPointerType(nullptr, 64);
+        break;
+      default: {
+        uint64_t bits = static_cast<uint64_t>(std::max<uint32_t>(1, ti.size)) * 8ull;
+        res = dib_->createBasicType(types_.format_type(tid), bits,
+                                    llvm::dwarf::DW_ATE_unsigned);
+        break;
+      }
+    }
+    di_types_[tid] = res;
+    return res;
+  }
   llvm::Type *lower_type(TypeId tid) {
     const TypeInfo &ti = types_.info(tid);
     switch (ti.kind) {
@@ -552,11 +668,39 @@ class LlvmEmitter {
 
   bool emit_function(const IrFunction &fn) {
     llvm::Function *lf = funcs_.at(fn.link_name);
+    llvm::DISubprogram *sp = nullptr;
+    uint32_t fn_line = 1;
+    if (dib_) {
+      LineColumn flc = resolve_line_col(fn.span, 1);
+      fn_line = flc.line;
+      std::vector<llvm::Metadata *> param_md;
+      param_md.push_back(lower_di_type(fn.return_type));
+      for (const auto &p : fn.params) {
+        llvm::DIType *pt = lower_di_type(p.type);
+        if (p.ownership == OwnershipMod::Inout) {
+          pt = dib_->createPointerType(pt, 64);
+        }
+        param_md.push_back(pt);
+      }
+      llvm::DISubroutineType *sty =
+          dib_->createSubroutineType(dib_->getOrCreateTypeArray(param_md));
+      llvm::DISubprogram::DISPFlags sp_flags = llvm::DISubprogram::SPFlagDefinition;
+      if (opts_.opt_level > 0) {
+        sp_flags |= llvm::DISubprogram::SPFlagOptimized;
+      }
+      sp = dib_->createFunction(
+          di_file_, fn.name, lf->getName(), di_file_, fn_line, sty, fn_line,
+          llvm::DINode::FlagPrototyped, sp_flags);
+      lf->setSubprogram(sp);
+    }
+
     std::vector<llvm::BasicBlock *> bbs(fn.blocks.size(), nullptr);
     for (size_t i = 0; i < fn.blocks.size(); ++i) {
       bbs[i] = llvm::BasicBlock::Create(ctx_, fn.blocks[i].name, lf);
     }
     std::vector<llvm::Value *> vals(fn.value_types.size(), nullptr);
+    std::unordered_map<ValueId, uint32_t> param_val_to_idx;
+    std::vector<bool> param_declared(fn.params.size(), false);
 
     // Emit reachable blocks in Reverse Post-Order (RPO) so dominators are
     // always lowered before uses regardless of block creation order.
@@ -590,6 +734,25 @@ class LlvmEmitter {
     for (size_t bi : postorder) {
       builder_.SetInsertPoint(bbs[bi]);
       for (const IrInst &inst : fn.blocks[bi].insts) {
+        bool is_param_home_store = false;
+        if (sp && inst.op == IrOp::Store && inst.operands.size() == 2) {
+          auto pit = param_val_to_idx.find(inst.operands[1]);
+          if (pit != param_val_to_idx.end() && !param_declared[pit->second]) {
+            is_param_home_store = true;
+          }
+        }
+        if (sp) {
+          if (inst.op == IrOp::Alloca || inst.op == IrOp::Param ||
+              is_param_home_store) {
+            // Line 0 keeps parameter homing inside the DWARF prologue so
+            // debuggers stop after arguments are stored into stack slots.
+            builder_.SetCurrentDebugLocation(llvm::DILocation::get(ctx_, 0, 0, sp));
+          } else {
+            LineColumn lc = resolve_line_col(inst.span, fn_line);
+            builder_.SetCurrentDebugLocation(
+                llvm::DILocation::get(ctx_, lc.line, lc.column, sp));
+          }
+        }
         llvm::Value *res = nullptr;
         switch (inst.op) {
           case IrOp::ConstInt:
@@ -954,8 +1117,28 @@ class LlvmEmitter {
             break;
         }
         if (inst.result != kInvalidValue) vals[inst.result] = res;
+        if (sp && inst.op == IrOp::Param && inst.result != kInvalidValue &&
+            inst.aux_index < fn.params.size()) {
+          param_val_to_idx[inst.result] = inst.aux_index;
+        } else if (sp && inst.op == IrOp::Store && inst.operands.size() == 2) {
+          auto pit = param_val_to_idx.find(inst.operands[1]);
+          if (pit != param_val_to_idx.end() && !param_declared[pit->second]) {
+            uint32_t pidx = pit->second;
+            param_declared[pidx] = true;
+            llvm::DIType *pty = lower_di_type(fn.params[pidx].type);
+            if (pty) {
+              llvm::DILocalVariable *dv = dib_->createParameterVariable(
+                  sp, fn.params[pidx].name, pidx + 1, di_file_, fn_line, pty, true);
+              dib_->insertDeclare(
+                  vals[inst.operands[0]], dv, dib_->createExpression(),
+                  llvm::DILocation::get(ctx_, fn_line, 1, sp),
+                  builder_.GetInsertBlock());
+            }
+          }
+        }
       }
     }
+    builder_.SetCurrentDebugLocation(llvm::DebugLoc());
     return true;
   }
 
@@ -963,7 +1146,13 @@ class LlvmEmitter {
   llvm::Module &mod_;
   const IrModule &ir_;
   const TypeRegistry &types_;
+  const CodegenOptions &opts_;
   llvm::IRBuilder<> builder_;
+
+  std::unique_ptr<llvm::DIBuilder> dib_;
+  llvm::DIFile *di_file_ = nullptr;
+  llvm::DICompileUnit *di_cu_ = nullptr;
+  std::unordered_map<TypeId, llvm::DIType *> di_types_;
 
   llvm::StructType *string_ty_ = nullptr;
   llvm::StructType *obj_hdr_ty_ = nullptr;
@@ -1019,7 +1208,7 @@ bool generate_code(const IrModule &ir, const TypeRegistry &types,
   mod.setTargetTriple(triple);
   mod.setDataLayout(tm->createDataLayout());
 
-  LlvmEmitter emitter(ctx, mod, ir, types);
+  LlvmEmitter emitter(ctx, mod, ir, types, opts);
   if (!emitter.emit_module()) return false;
 
   // NOTE (LLVM Verifier audit): verifyModule returns TRUE on error!

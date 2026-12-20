@@ -65,5 +65,6 @@ if(AWL_ENABLE_LLVM AND APPLE)
             "$<TARGET_FILE:awlc>"
             "$<TARGET_FILE:awl_runtime>"
             "$<TARGET_FILE:awl_objc_runtime>"
+            "$<TARGET_FILE:awl-verify>"
   )
 endif()

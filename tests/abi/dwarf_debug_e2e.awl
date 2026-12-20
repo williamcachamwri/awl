@@ -1,0 +1,14 @@
+@inline(never)
+func compute_scaled(base: Int64, factor: Int64) -> Int64 {
+  let prod = base * factor
+  let res = prod + 7
+  return res
+}
+
+func main() -> Int32 {
+  let ans = compute_scaled(base: 6, factor: 7)
+  if ans != 49 {
+    return 1
+  }
+  return 0
+}

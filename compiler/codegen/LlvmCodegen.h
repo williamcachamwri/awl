@@ -5,6 +5,7 @@
 
 #include "AwlIR.h"
 #include "DiagnosticEngine.h"
+#include "SourceManager.h"
 
 namespace awl {
 
@@ -19,6 +20,11 @@ struct CodegenOptions {
   int opt_level = 0;  // 0..3
   EmitKind emit = EmitKind::Object;
   std::string output_path;
+  bool emit_debug_info = false;
+  const SourceManager *source_manager = nullptr;
+  std::string source_filename;
+  std::string source_directory;
+  uint32_t debug_line_offset = 0;
 };
 
 // Lowers verified Awl IR into LLVM IR, runs LLVM verification and requested

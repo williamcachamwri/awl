@@ -4,6 +4,7 @@ set -euo pipefail
 AWLC="$1"
 RT="$2"
 OBJC_RT="$3"
+AWL_VERIFY="${4:-}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
 TMP="$(mktemp -d)"
@@ -113,3 +114,57 @@ for spec in "arm64-apple-ios17.0:iphoneos:2" "arm64-apple-ios17.0-simulator:ipho
   fi
   echo "PASS $TRIPLE object + executable (LC_BUILD_VERSION platform $PLATFORM), not executed"
 done
+
+# 11. Standalone awl-verify tool (cold, proof cache, JSON, and counterexample rejection)
+if [ -n "$AWL_VERIFY" ] && [ -x "$AWL_VERIFY" ]; then
+  cat > "$TMP/v_ok.awl" << 'EOF'
+verified func add_delta(x: inout Int64, d: Int64)
+  requires x >= 0
+  requires x <= 100
+  requires d >= 0
+  requires d <= 50
+  ensures x == old(x) + d
+{
+  x += d
+}
+EOF
+  cat > "$TMP/v_bad.awl" << 'EOF'
+verified func broken(x: inout Int64)
+  requires x >= 0
+  requires x <= 10
+  ensures x == old(x) + 1
+{
+  x += 2
+}
+EOF
+  "$AWL_VERIFY" --cold --json "$TMP/v_ok.awl" | grep -q '"cache_hit": false'
+  "$AWL_VERIFY" --cache "$TMP/vcache" --json "$TMP/v_ok.awl" | grep -q '"cache_hit": false'
+  "$AWL_VERIFY" --cache "$TMP/vcache" --json "$TMP/v_ok.awl" | grep -q '"cache_hit": true'
+  "$AWL_VERIFY" --json "$TMP/v_ok.awl" | grep -q '"all_proved": true'
+  if "$AWL_VERIFY" --cold "$TMP/v_bad.awl" >/dev/null 2>&1; then
+    echo "ERROR: awl-verify unexpectedly accepted broken postcondition" >&2
+    exit 1
+  fi
+  echo "PASS awl-verify standalone cold/cache/json/rejection checks"
+fi
+
+# 12. DWARF debug info (-g): dwarfdump --verify (.o and .dSYM) + live lldb breakpoint
+"$AWLC" -g -O0 --emit-object "$REPO_ROOT/tests/abi/dwarf_debug_e2e.awl" -o "$TMP/dwarf_e2e.o"
+xcrun dwarfdump --verify "$TMP/dwarf_e2e.o" >/dev/null
+"$AWLC" -g -O0 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/dwarf_debug_e2e.awl" -o "$TMP/dwarf_e2e"
+[ -d "$TMP/dwarf_e2e.dSYM" ]
+xcrun dwarfdump --verify "$TMP/dwarf_e2e.dSYM" >/dev/null
+"$TMP/dwarf_e2e"
+LLDB_OUT="$(lldb --batch \
+  -o "b compute_scaled" \
+  -o "run" \
+  -o "bt" \
+  -o "frame variable" \
+  -o "continue" \
+  "$TMP/dwarf_e2e" 2>&1)"
+echo "$LLDB_OUT" | grep -q "stop reason = breakpoint 1"
+echo "$LLDB_OUT" | grep -q "dwarf_debug_e2e.awl:"
+echo "$LLDB_OUT" | grep -q "base = 6"
+echo "$LLDB_OUT" | grep -q "factor = 7"
+echo "$LLDB_OUT" | grep -q "exited with status = 0"
+echo "PASS DWARF -g dwarfdump --verify (.o and .dSYM) and live lldb breakpoint/frame variable"
