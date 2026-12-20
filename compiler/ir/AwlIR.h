@@ -85,6 +85,7 @@ enum class IrOp : uint8_t {
   ContractReq,
   ContractEns,
   AssertCheck,
+  AssertMainActor,
   AssumeAxiom,
 
   // Terminators
@@ -127,6 +128,7 @@ inline bool has_side_effects(IrOp op) {
     case IrOp::ContractReq:
     case IrOp::ContractEns:
     case IrOp::AssertCheck:
+    case IrOp::AssertMainActor:
     case IrOp::AssumeAxiom:
     case IrOp::Ret:
     case IrOp::RetErr:

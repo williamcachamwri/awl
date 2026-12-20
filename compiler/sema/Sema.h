@@ -107,7 +107,8 @@ class Sema {
   bool compute_struct_layout(TypeId tid, std::vector<uint8_t> &visit_state,
                              SourceSpan span);
   void resolve_func_signatures();
-  void resolve_single_func_sig(DeclId did, TypeId owner_type);
+  void resolve_single_func_sig(DeclId did, TypeId owner_type,
+                               uint32_t inherited_flags = 0);
   void check_func_body(DeclId did);
   void check_contract_expr(ExprId expr, const FuncSig &sig, bool allow_result);
 
@@ -150,6 +151,9 @@ class Sema {
   TypeId do_inferred_err_ty_ = kInvalidTypeId;
   bool in_do_block_ = false;
   bool inside_try_ = false;
+  bool inside_await_ = false;
+  bool in_async_func_ = false;
+  bool in_main_actor_ = false;
   bool in_init_ = false;
   bool in_verified_func_ = false;
   bool in_ensures_clause_ = false;

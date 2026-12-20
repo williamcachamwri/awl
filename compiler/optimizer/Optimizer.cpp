@@ -259,7 +259,7 @@ bool contract_arc_function(IrFunction &fn, const TypeRegistry &types,
         // destructor timing or drop an alias.
         if (cur.op == IrOp::Release || cur.op == IrOp::CallDirect ||
             cur.op == IrOp::CallExtern || cur.op == IrOp::CallThrowing ||
-            cur.op == IrOp::AssertCheck ||
+            cur.op == IrOp::AssertCheck || cur.op == IrOp::AssertMainActor ||
             (cur.op == IrOp::Store && types.is_awl_refcounted(cur.type))) {
           break;
         }

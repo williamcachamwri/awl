@@ -1,0 +1,78 @@
+extern func awl_debug_live_objects() -> UInt64
+extern func awl_is_main_thread() -> Int32
+
+enum FetchErr {
+  case timeout
+  case malformed
+}
+
+@MainActor
+class ViewModel {
+  var score: Int64
+
+  init(initial: Int64) {
+    self.score = initial
+  }
+
+  async func reload(ok: Bool) throws(FetchErr) -> Int64 {
+    let delta = try await fetch_delta(ok: ok)
+    self.score += delta
+    return self.score
+  }
+}
+
+async func fetch_delta(ok: Bool) throws(FetchErr) -> Int64 {
+  if !ok {
+    throw FetchErr.timeout
+  }
+  let base = await compute_bonus(x: 15)
+  return base + 7
+}
+
+async func compute_bonus(x: Int64) -> Int64 {
+  return x * 2
+}
+
+@MainActor
+async func run_ui_flow() -> Int64 {
+  let vm = ViewModel(initial: 5)
+  var total: Int64 = 0
+  do {
+    total = try await vm.reload(ok: true)
+  } catch _ {
+    return -1
+  }
+  do {
+    let _ = try await vm.reload(ok: false)
+    return -2
+  } catch err {
+    switch err {
+      case .timeout: total += 100
+      case .malformed: total += 200
+    }
+  }
+  return total
+}
+
+@MainActor
+async func main() -> Int32 {
+  var on_main: Int32 = 0
+  unsafe {
+    on_main = awl_is_main_thread()
+  }
+  if on_main != 1 {
+    return 10
+  }
+  let res = await run_ui_flow()
+  if res != 142 {
+    return 11
+  }
+  var live: UInt64 = 1
+  unsafe {
+    live = awl_debug_live_objects()
+  }
+  if live != 0 {
+    return 12
+  }
+  return 0
+}

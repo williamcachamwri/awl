@@ -247,7 +247,8 @@ void Sema::resolve_nominal_layouts() {
   }
 }
 
-void Sema::resolve_single_func_sig(DeclId did, TypeId owner_type) {
+void Sema::resolve_single_func_sig(DeclId did, TypeId owner_type,
+                                   uint32_t inherited_flags) {
   const Decl &d = mod_.decls[did];
   FuncSig sig;
   sig.decl_id = did;
@@ -256,6 +257,9 @@ void Sema::resolve_single_func_sig(DeclId did, TypeId owner_type) {
   sig.owner_type = owner_type;
   sig.is_init = has_flag(d.flags, DeclFlags::Init);
   sig.is_deinit = has_flag(d.flags, DeclFlags::Deinit);
+  if (!sig.is_deinit) {
+    sig.flags |= inherited_flags;
+  }
 
   if (owner_type != kInvalidTypeId) {
     std::string owner_name = types_.format_type(owner_type);
@@ -309,9 +313,12 @@ void Sema::resolve_func_signatures() {
       auto nit = res_.named_types.find(d.name);
       if (nit == res_.named_types.end()) continue;
       TypeId tid = nit->second;
+      uint32_t inherited = has_flag(d.flags, DeclFlags::MainActor)
+                               ? static_cast<uint32_t>(DeclFlags::MainActor)
+                               : 0u;
       for (DeclId mem_id : d.members) {
         if (mod_.decls[mem_id].kind == DeclKind::Func) {
-          resolve_single_func_sig(mem_id, tid);
+          resolve_single_func_sig(mem_id, tid, inherited);
         }
       }
     }
@@ -502,6 +509,9 @@ int32_t Sema::instantiate_generic_func(DeclId decl_id,
   auto saved_do_err = do_inferred_err_ty_;
   auto saved_in_do = in_do_block_;
   auto saved_in_try = inside_try_;
+  auto saved_in_await = inside_await_;
+  auto saved_in_async = in_async_func_;
+  auto saved_in_ma = in_main_actor_;
   auto saved_in_init = in_init_;
   auto saved_verified = in_verified_func_;
   auto saved_unsafe = in_unsafe_block_;
@@ -561,6 +571,9 @@ int32_t Sema::instantiate_generic_func(DeclId decl_id,
   in_do_block_ = false;
   do_inferred_err_ty_ = kInvalidTypeId;
   inside_try_ = false;
+  inside_await_ = false;
+  in_async_func_ = has_flag(fn.flags, DeclFlags::Async);
+  in_main_actor_ = has_flag(fn.flags, DeclFlags::MainActor);
   in_init_ = false;
   in_verified_func_ = has_flag(fn.flags, DeclFlags::Verified);
   in_unsafe_block_ = false;
@@ -608,6 +621,9 @@ int32_t Sema::instantiate_generic_func(DeclId decl_id,
   do_inferred_err_ty_ = saved_do_err;
   in_do_block_ = saved_in_do;
   inside_try_ = saved_in_try;
+  inside_await_ = saved_in_await;
+  in_async_func_ = saved_in_async;
+  in_main_actor_ = saved_in_ma;
   in_init_ = saved_in_init;
   in_verified_func_ = saved_verified;
   in_unsafe_block_ = saved_unsafe;
@@ -676,6 +692,9 @@ void Sema::check_func_body(DeclId did) {
   in_do_block_ = false;
   do_inferred_err_ty_ = kInvalidTypeId;
   inside_try_ = false;
+  inside_await_ = false;
+  in_async_func_ = has_flag(sig.flags, DeclFlags::Async);
+  in_main_actor_ = has_flag(sig.flags, DeclFlags::MainActor);
   in_init_ = sig.is_init;
   in_verified_func_ = has_flag(fn.flags, DeclFlags::Verified);
   in_unsafe_block_ = false;
@@ -1314,6 +1333,23 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
 
   auto check_sig_args = [&](const FuncSig &sig, ResolvedCall &rc,
                             const std::string &display_name) -> bool {
+    if (has_flag(sig.flags, DeclFlags::MainActor) && !in_main_actor_ &&
+        !in_unsafe_block_) {
+      diags_.error("S0029", e.span,
+                   "call to @MainActor " + display_name +
+                       " requires caller to be @MainActor or inside 'unsafe'");
+    }
+    if (has_flag(sig.flags, DeclFlags::Async)) {
+      if (!in_async_func_) {
+        diags_.error("S0030", e.span,
+                     "cannot call async " + display_name +
+                         " from a synchronous function");
+      } else if (!inside_await_) {
+        diags_.error("S0030", e.span,
+                     "call to async " + display_name +
+                         " must be marked with 'await'");
+      }
+    }
     if (sig.can_throw) {
       if (!inside_try_) {
         diags_.error("S0027", e.span,
@@ -1351,7 +1387,9 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
       return false;
     }
     bool saved_try = inside_try_;
+    bool saved_await = inside_await_;
     inside_try_ = false;
+    inside_await_ = false;
     for (size_t i = 0; i < sig.param_types.size(); ++i) {
       SymbolId expected_lbl = sig.param_labels[i];
       if (e.call_args[i].label != kInvalidSymbolId &&
@@ -1376,6 +1414,7 @@ TypeId Sema::check_call(const Expr &e, ExprId eid) {
       rc.ordered_args.push_back(arg_expr);
     }
     inside_try_ = saved_try;
+    inside_await_ = saved_await;
     return true;
   };
 
@@ -1779,8 +1818,17 @@ TypeId Sema::synth_expr(ExprId eid) {
         inside_try_ = true;
         result = synth_expr(e.lhs);
         inside_try_ = prev_try;
+      } else if (e.unary_op == UnaryOp::Await) {
+        if (!in_async_func_) {
+          diags_.error("S0030", e.span,
+                       "'await' is only allowed inside an 'async' function");
+        }
+        bool prev_await = inside_await_;
+        inside_await_ = true;
+        result = synth_expr(e.lhs);
+        inside_await_ = prev_await;
       } else {
-        // borrow / inout / move / await preserve operand type
+        // borrow / inout / move preserve operand type
         result = synth_expr(e.lhs);
       }
       break;

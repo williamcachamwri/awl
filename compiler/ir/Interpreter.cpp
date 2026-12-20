@@ -586,6 +586,7 @@ class IrInterpreter {
             break;
           case IrOp::ContractReq:
           case IrOp::ContractEns:
+          case IrOp::AssertMainActor:
           case IrOp::AssumeAxiom:
           case IrOp::BorrowBegin:
           case IrOp::BorrowEnd:

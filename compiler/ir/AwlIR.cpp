@@ -72,6 +72,7 @@ const char *op_name(IrOp op) {
     case IrOp::ContractReq: return "contract_req";
     case IrOp::ContractEns: return "contract_ens";
     case IrOp::AssertCheck: return "assert_check";
+    case IrOp::AssertMainActor: return "assert_main_actor";
     case IrOp::AssumeAxiom: return "assume_axiom";
     case IrOp::Ret: return "ret";
     case IrOp::RetErr: return "ret_err";
@@ -453,7 +454,7 @@ class IrLowerer {
     IrFunction fn;
     fn.name = std::string(interner_.str(d.name));
     fn.link_name = sig.link_name;
-    fn.flags = d.flags;
+    fn.flags = sig.flags;
     fn.is_extern = has_flag(d.flags, DeclFlags::Extern) ||
                    has_flag(d.flags, DeclFlags::ImportedDecl) ||
                    d.body == kInvalidStmt;
@@ -549,6 +550,14 @@ class IrLowerer {
         scopes_.back().locals[sig.param_names[i]] = ls;
         if (owned) scopes_.back().owned_arc_slots.push_back(ls);
       }
+    }
+
+    if (has_flag(sig.flags, DeclFlags::MainActor)) {
+      IrInst ama;
+      ama.op = IrOp::AssertMainActor;
+      ama.type = types_.void_ty();
+      ama.span = d.span;
+      emit(std::move(ama));
     }
 
     for (ExprId req : d.requires_clauses) {
@@ -675,7 +684,8 @@ class IrLowerer {
       return lower_owned_expr(e.lhs, target_ty);
     }
 
-    if (e.kind == ExprKind::Unary && e.unary_op == UnaryOp::Try) {
+    if (e.kind == ExprKind::Unary &&
+        (e.unary_op == UnaryOp::Try || e.unary_op == UnaryOp::Await)) {
       return lower_owned_expr(e.lhs, target_ty);
     }
 
@@ -2164,7 +2174,7 @@ class IrLowerer {
           return r;
         }
         if (e.unary_op == UnaryOp::Borrow || e.unary_op == UnaryOp::Inout ||
-            e.unary_op == UnaryOp::Try) {
+            e.unary_op == UnaryOp::Try || e.unary_op == UnaryOp::Await) {
           return lower_expr(e.lhs);
         }
         if (e.unary_op == UnaryOp::Neg && mod_.exprs[e.lhs].kind == ExprKind::IntLit &&

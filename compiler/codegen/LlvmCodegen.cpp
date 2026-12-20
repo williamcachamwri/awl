@@ -235,6 +235,8 @@ class LlvmEmitter {
         "awl_trap_shift", llvm::FunctionType::get(void_ty, false));
     trap_assert_ = mod_.getOrInsertFunction(
         "awl_trap_assert", llvm::FunctionType::get(void_ty, {ptr_ty}, false));
+    assert_main_actor_ = mod_.getOrInsertFunction(
+        "awl_assert_main_actor", llvm::FunctionType::get(void_ty, false));
 
     print_i64_ = mod_.getOrInsertFunction(
         "awl_print_i64", llvm::FunctionType::get(void_ty, {i64_ty}, false));
@@ -1059,6 +1061,9 @@ class LlvmEmitter {
             builder_.SetInsertPoint(ok_bb);
             break;
           }
+          case IrOp::AssertMainActor:
+            builder_.CreateCall(assert_main_actor_);
+            break;
           case IrOp::Retain:
             builder_.CreateCall(retain_fn_, {vals[inst.operands[0]]});
             break;
@@ -1161,6 +1166,7 @@ class LlvmEmitter {
   llvm::FunctionCallee trap_div_zero_;
   llvm::FunctionCallee trap_shift_;
   llvm::FunctionCallee trap_assert_;
+  llvm::FunctionCallee assert_main_actor_;
   llvm::FunctionCallee print_i64_;
   llvm::FunctionCallee print_f64_;
   llvm::FunctionCallee print_str_;

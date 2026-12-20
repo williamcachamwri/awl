@@ -231,8 +231,10 @@ void emit_func_header_stub(const awl::ModuleAst &m, const awl::SourceManager &sm
   } else {
     os << "@imported ";
   }
+  if (awl::has_flag(d.flags, awl::DeclFlags::MainActor)) os << "@MainActor ";
   if (awl::has_flag(d.flags, awl::DeclFlags::Verified)) os << "verified ";
   if (awl::has_flag(d.flags, awl::DeclFlags::NoInline)) os << "@inline(never) ";
+  if (awl::has_flag(d.flags, awl::DeclFlags::Async)) os << "async ";
   if (awl::has_flag(d.flags, awl::DeclFlags::Init)) {
     os << "init(";
   } else {
