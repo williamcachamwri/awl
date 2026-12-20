@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: macOS ARM64 (${{ matrix.preset }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - preset: macos-arm64-debug
+            build_preset: debug
+            test_preset: debug
+          - preset: macos-arm64-release
+            build_preset: release
+            test_preset: release
+          - preset: macos-arm64-relwithdebinfo
+            build_preset: relwithdebinfo
+            test_preset: relwithdebinfo
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies (LLVM, CMake, Ninja)
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm cmake ninja
+
+      - name: Verify bootstrap constraints (no Rust/Zig/swiftc in awlc)
+        run: |
+          set -euo pipefail
+          if rg -n "swiftc|rustc|cargo|zig" compiler/ runtime/ tools/ CMakeLists.txt; then
+            echo "ERROR: prohibited toolchain reference found in compiler/runtime/tools" >&2
+            exit 1
+          fi
+
+      - name: Configure and build
+        run: |
+          set -euo pipefail
+          cmake --preset "${{ matrix.preset }}"
+          cmake --build --preset "${{ matrix.build_preset }}"
+
+      - name: Run unit, verifier, SDK importer, and ABI/AppKit tests
+        run: |
+          set -euo pipefail
+          ctest --preset "${{ matrix.test_preset }}" --output-on-failure
+
+      - name: Verify awl toolchain CLI
+        if: matrix.build_preset == 'release'
+        run: |
+          set -euo pipefail
+          ./build/release/tools/awl/awl version
+          ./build/release/tools/awl/awl doctor

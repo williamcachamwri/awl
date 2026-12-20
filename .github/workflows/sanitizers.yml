@@ -1,0 +1,71 @@
+name: Sanitizers and Fuzzing
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 4 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: san-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  asan-ubsan:
+    name: ASan + UBSan
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm cmake ninja
+
+      - name: Build and run ASan + UBSan suite
+        run: |
+          set -euo pipefail
+          cmake --preset macos-arm64-asan
+          cmake --build --preset asan
+          ctest --preset asan --output-on-failure
+
+  tsan:
+    name: ThreadSanitizer (ARC Runtime & Ownership)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm cmake ninja
+
+      - name: Build and run TSan tests
+        run: |
+          set -euo pipefail
+          cmake --preset macos-arm64-tsan
+          cmake --build --preset tsan --target awl_runtime_arc_test awl_ownership_test
+          ctest --preset tsan -R "awl_runtime_arc_test|awl_ownership_test" --output-on-failure
+
+  fuzz-smoke:
+    name: Coverage-Guided libFuzzer Smoke
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Homebrew LLVM
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
+
+      - name: Run libFuzzer pipeline target
+        run: |
+          set -euo pipefail
+          scripts/run-fuzzers 5000
