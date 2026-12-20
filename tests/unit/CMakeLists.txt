@@ -46,6 +46,12 @@ target_link_libraries(awl_verification_test
 )
 add_test(NAME awl_verification_test COMMAND awl_verification_test)
 
+add_executable(awl_verifier_soundness_test verifier_soundness_test.cpp)
+target_link_libraries(awl_verifier_soundness_test
+  PRIVATE awl_verification awl_parser awl_compiler_flags
+)
+add_test(NAME awl_verifier_soundness_test COMMAND awl_verifier_soundness_test)
+
 if(AWL_ENABLE_LLVM AND APPLE)
   add_executable(awl_sdk_importer_test sdk_importer_test.cpp)
   target_link_libraries(awl_sdk_importer_test
