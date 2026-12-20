@@ -451,7 +451,7 @@ int32_t awl_appkit_run_glass_window(const char *title_utf8,
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
     [win setReleasedWhenClosed:NO];
-    [win setTitle:[NSString stringWithUTF8String:(title_utf8 ? title_utf8 : "Awl Liquid Glass")]];
+    [win setTitle:[NSString stringWithUTF8String:(title_utf8 ? title_utf8 : "")]];
     [win setTitleVisibility:NSWindowTitleHidden];
     [win setTitlebarAppearsTransparent:YES];
     [win setMovableByWindowBackground:YES];
@@ -515,7 +515,7 @@ int32_t awl_appkit_run_glass_window(const char *title_utf8,
 
     NSTextField *heading =
         [[[NSTextField alloc] initWithFrame:NSMakeRect(16, 114, 380, 32)] autorelease];
-    [heading setStringValue:[NSString stringWithUTF8String:(heading_utf8 ? heading_utf8 : "Awl Liquid Glass")]];
+    [heading setStringValue:[NSString stringWithUTF8String:(heading_utf8 ? heading_utf8 : "")]];
     [heading setBezeled:NO];
     [heading setDrawsBackground:NO];
     [heading setEditable:NO];

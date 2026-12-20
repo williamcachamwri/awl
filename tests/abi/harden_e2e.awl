@@ -1,0 +1,69 @@
+extern func awl_debug_live_objects() -> Int64
+
+func live_count() -> Int64 {
+  unsafe {
+    return awl_debug_live_objects()
+  }
+}
+
+class SecretVault {
+  var seed: Int64
+  var secretTag: String
+
+  init(seed: Int64, secretTag: String) {
+    self.seed = seed
+    self.secretTag = secretTag
+  }
+
+  func computeChecksum(rounds: Int64) -> Int64 {
+    var acc: Int64 = self.seed
+    var i: Int64 = 0
+    while i < rounds {
+      if (i % 3) == 0 {
+        acc = (acc + i * 7) ^ 0x5A
+      } else if (i % 3) == 1 {
+        acc = (acc - i * 3) + 19
+      } else {
+        acc = acc + (i & 15) * 11
+      }
+      i += 1
+    }
+    return acc
+  }
+}
+
+@inline(never)
+func verify_license_token(code: Int64) -> String {
+  let prefix = "TOP_SECRET_LICENSE_KEY_99481"
+  let endpoint = "INTERNAL_ADMIN_ENDPOINT"
+  if code == 42 {
+    return prefix + "@" + endpoint
+  }
+  return "DENIED"
+}
+
+@inline(never)
+func compute_secret_checksum(n: Int64) -> Int64 {
+  let vault = SecretVault(seed: 1337, secretTag: "VAULT_ALPHA_99")
+  let base = vault.computeChecksum(rounds: n)
+  let adjust: (Int64) -> Int64 = { x in
+    var r = x
+    for k in 1...5 {
+      r += k * 3
+    }
+    return r
+  }
+  return adjust(base)
+}
+
+func main() -> Int32 {
+  let base_live = live_count()
+  let chk = compute_secret_checksum(n: 25)
+  let tok = verify_license_token(code: 42)
+  let expected = "TOP_SECRET_LICENSE_KEY_99481@INTERNAL_ADMIN_ENDPOINT"
+  if tok != expected { return 1 }
+  let msg = "chk=\(chk) len=\(tok.byteCount)"
+  printStr(msg)
+  if live_count() != base_live { return 2 }
+  return 0
+}

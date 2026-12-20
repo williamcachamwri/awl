@@ -237,7 +237,8 @@ int main(int argc, char **argv) {
         out_app = argv[++i];
       } else if (!a.empty() && a[0] == '-') {
         extra_flags.push_back(a);
-        if ((a == "-framework" || a == "--sdk" || a == "--target" || a == "--runtime-lib") &&
+        if ((a == "-framework" || a == "--sdk" || a == "--target" ||
+             a == "--runtime-lib" || a == "--harden-level" || a == "--harden-seed") &&
             i + 1 < argc) {
           extra_flags.push_back(argv[++i]);
         }

@@ -56,6 +56,9 @@ struct CliOptions {
   std::vector<std::string> frameworks;
   std::vector<std::string> extra_objects;
   int opt_level = 0;
+  int harden_level = 0;
+  uint64_t harden_seed = 0;
+  bool harden_anti_debug = false;
   unsigned jobs = 0;  // 0 = auto
   bool emit_debug_info = false;
   bool verify_sdk_imports = false;
@@ -90,6 +93,10 @@ void print_usage(std::ostream &os) {
      << "  --runtime-lib <path>       Path to libawl_runtime.a\n"
      << "  --objc                     Link Awl Objective-C runtime bridge and Foundation\n"
      << "  -framework <Name>          Link Apple framework\n"
+     << "  --harden                   Enable binary hardening (level 2: string encryption, CFF, MBA, strip)\n"
+     << "  --harden-level <0..3>      Hardening intensity (1=strings+MBA+symbols, 2=+CFF+opaque, 3=+decoys+anti-debug)\n"
+     << "  --harden-seed <u64>        Deterministic seed for binary hardening transforms\n"
+     << "  --harden-anti-debug        Inject public Darwin PT_DENY_ATTACH + sysctl P_TRACED guard\n"
      << "  -h, --help                 Show this help\n";
 }
 
@@ -145,6 +152,19 @@ bool parse_args(int argc, char **argv, CliOptions &opts) {
       opts.runtime_lib = argv[++i];
     } else if (a == "--objc") {
       opts.link_objc = true;
+    } else if (a == "--harden") {
+      if (opts.harden_level < 2) opts.harden_level = 2;
+    } else if (a == "--harden-level" && i + 1 < argc) {
+      opts.harden_level = std::atoi(argv[++i]);
+    } else if (a.rfind("--harden-level=", 0) == 0) {
+      opts.harden_level = std::atoi(a.c_str() + 15);
+    } else if (a == "--harden-seed" && i + 1 < argc) {
+      opts.harden_seed = std::strtoull(argv[++i], nullptr, 0);
+    } else if (a.rfind("--harden-seed=", 0) == 0) {
+      opts.harden_seed = std::strtoull(a.c_str() + 14, nullptr, 0);
+    } else if (a == "--harden-anti-debug") {
+      opts.harden_anti_debug = true;
+      if (opts.harden_level == 0) opts.harden_level = 1;
     } else if (a == "-framework" && i + 1 < argc) {
       opts.frameworks.push_back(argv[++i]);
       opts.link_objc = true;
@@ -510,9 +530,14 @@ bool compile_buffer_to_object(const std::string &display_name,
   cg_opts.opt_level = opts.opt_level;
   cg_opts.emit = awl::EmitKind::Object;
   cg_opts.output_path = obj_path;
-  cg_opts.emit_debug_info = opts.emit_debug_info;
+  cg_opts.emit_debug_info = opts.emit_debug_info && (opts.harden_level == 0);
   cg_opts.source_manager = &sm;
   cg_opts.debug_line_offset = debug_line_offset;
+  cg_opts.harden.level = opts.harden_level;
+  cg_opts.harden.anti_debug = opts.harden_anti_debug;
+  cg_opts.harden.seed = opts.harden_seed;
+  // Multi-file compilation preserves cross-TU symbols until final strip -x.
+  cg_opts.harden.hide_internal_symbols = false;
   if (!awl::generate_code(ir, types, cg_opts, diags)) {
     err_out = diags.format_all(sm);
     return false;
@@ -596,6 +621,9 @@ int link_objects(const CliOptions &opts, const char *argv0,
   std::vector<std::string> link_cmd = {
       "/usr/bin/clang", "-target", opts.target_triple, "-Wl,-dead_strip",
   };
+  if (opts.harden_level > 0 || opts.harden_anti_debug) {
+    link_cmd.push_back("-Wl,-pie");
+  }
   if (!sdk.empty()) {
     link_cmd.push_back("-isysroot");
     link_cmd.push_back(sdk);
@@ -627,7 +655,13 @@ int link_objects(const CliOptions &opts, const char *argv0,
   }
   link_cmd.push_back("-o");
   link_cmd.push_back(out_exe);
-  return run_subprocess(link_cmd);
+  int lrc = run_subprocess(link_cmd);
+  if (lrc == 0 && (opts.harden_level > 0 || opts.harden_anti_debug)) {
+    // Strip all local/internal Mach-O symbols while preserving dyld imports,
+    // @objc metadata, and exported entry points (safe for codesign & AppKit).
+    (void)run_subprocess({"/usr/bin/strip", "-x", out_exe});
+  }
+  return lrc;
 }
 
 int run_multifile_build(CliOptions opts, const char *argv0) {
@@ -691,6 +725,9 @@ int run_multifile_build(CliOptions opts, const char *argv0) {
   mod_ih.update(opts.target_triple);
   mod_ih.update(std::to_string(opts.opt_level));
   mod_ih.update(opts.emit_debug_info ? "g1" : "g0");
+  mod_ih.update("h" + std::to_string(opts.harden_level) +
+                (opts.harden_anti_debug ? "d1" : "d0") +
+                std::to_string(opts.harden_seed));
   for (const auto &u : units) {
     mod_ih.update(u.iface_hash);
   }
@@ -1029,9 +1066,15 @@ int main(int argc, char **argv) {
   awl::CodegenOptions cg_opts;
   cg_opts.target_triple = opts.target_triple;
   cg_opts.opt_level = opts.opt_level;
-  cg_opts.emit_debug_info = opts.emit_debug_info;
+  cg_opts.emit_debug_info = opts.emit_debug_info && (opts.harden_level == 0);
   cg_opts.source_manager = active_sm;
   cg_opts.debug_line_offset = single_debug_line_offset;
+  cg_opts.harden.level = opts.harden_level;
+  cg_opts.harden.anti_debug = opts.harden_anti_debug;
+  cg_opts.harden.seed = opts.harden_seed;
+  cg_opts.harden.hide_internal_symbols =
+      (opts.mode == OutputMode::Executable || opts.mode == OutputMode::EmitLlvm ||
+       opts.mode == OutputMode::EmitAssembly);
 
   if (opts.mode == OutputMode::EmitLlvm) {
     cg_opts.emit = awl::EmitKind::LlvmIr;

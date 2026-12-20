@@ -98,11 +98,11 @@ for spec in "arm64-apple-ios17.0:iphoneos:2" "arm64-apple-ios17.0-simulator:ipho
     continue
   fi
   mkdir -p "$TMP/$SDKNAME"
-  for src in awl_core.c awl_object.c awl_concurrency.c awl_stdlib.c; do
+  for src in awl_core.c awl_object.c awl_concurrency.c awl_stdlib.c awl_harden.c; do
     clang -std=c17 -O2 -target "$TRIPLE" -isysroot "$XSDK" -c "$REPO_ROOT/runtime/$src" \
       -o "$TMP/$SDKNAME/${src%.c}.o"
   done
-  ar rcs "$TMP/$SDKNAME/libawl_runtime.a" "$TMP/$SDKNAME"/awl_core.o "$TMP/$SDKNAME"/awl_object.o "$TMP/$SDKNAME"/awl_concurrency.o "$TMP/$SDKNAME"/awl_stdlib.o
+  ar rcs "$TMP/$SDKNAME/libawl_runtime.a" "$TMP/$SDKNAME"/awl_core.o "$TMP/$SDKNAME"/awl_object.o "$TMP/$SDKNAME"/awl_concurrency.o "$TMP/$SDKNAME"/awl_stdlib.o "$TMP/$SDKNAME"/awl_harden.o
   "$AWLC" -O2 --target "$TRIPLE" --emit-object "$REPO_ROOT/tests/abi/enum_switch_e2e.awl" -o "$TMP/$SDKNAME/app.o"
   otool -l "$TMP/$SDKNAME/app.o" | grep -A3 LC_BUILD_VERSION | grep -q "platform $PLATFORM"
   "$AWLC" -O2 --target "$TRIPLE" --runtime-lib "$TMP/$SDKNAME/libawl_runtime.a" \

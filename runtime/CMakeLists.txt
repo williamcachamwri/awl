@@ -3,6 +3,7 @@ add_library(awl_runtime STATIC
   awl_object.c
   awl_concurrency.c
   awl_stdlib.c
+  awl_harden.c
 )
 target_include_directories(awl_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(awl_runtime PRIVATE

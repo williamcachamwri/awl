@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+AWL="$1"
+AWLC="$2"
+RT="$3"
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+# 1. Differential correctness: plain vs level 1 vs level 2 (--harden) vs level 3 + anti-debug
+"$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/harden_e2e.awl" -o "$TMP/plain"
+"$AWLC" -O2 --harden-level=1 --harden-seed=0x123456789abcdef0 --runtime-lib "$RT" \
+  "$REPO_ROOT/tests/abi/harden_e2e.awl" -o "$TMP/h1"
+"$AWLC" -O2 --harden --harden-seed=0x123456789abcdef0 --runtime-lib "$RT" \
+  "$REPO_ROOT/tests/abi/harden_e2e.awl" -o "$TMP/h2"
+"$AWLC" -O2 --harden-level=3 --harden-anti-debug --harden-seed=0x123456789abcdef0 \
+  --runtime-lib "$RT" "$REPO_ROOT/tests/abi/harden_e2e.awl" -o "$TMP/h3"
+
+OUT_PLAIN="$("$TMP/plain")"
+OUT_H1="$("$TMP/h1")"
+OUT_H2="$("$TMP/h2")"
+OUT_H3="$("$TMP/h3")"
+[ "$OUT_PLAIN" = "$OUT_H1" ]
+[ "$OUT_PLAIN" = "$OUT_H2" ]
+[ "$OUT_PLAIN" = "$OUT_H3" ]
+echo "PASS differential output across plain / L1 / L2 / L3+anti-debug: $OUT_H3"
+
+# 2. Static RE check: plaintext secret strings must exist in plain, be ABSENT in hardened binaries
+strings "$TMP/plain" | grep -q "TOP_SECRET_LICENSE_KEY_99481"
+strings "$TMP/plain" | grep -q "INTERNAL_ADMIN_ENDPOINT"
+for bin in "$TMP/h1" "$TMP/h2" "$TMP/h3"; do
+  if strings "$bin" | grep -q "TOP_SECRET_LICENSE_KEY_99481"; then
+    echo "ERROR: plaintext secret leaked in hardened binary $bin" >&2; exit 1
+  fi
+  if strings "$bin" | grep -q "INTERNAL_ADMIN_ENDPOINT"; then
+    echo "ERROR: plaintext endpoint leaked in hardened binary $bin" >&2; exit 1
+  fi
+  if strings "$bin" | grep -q "SecretVault"; then
+    echo "ERROR: plaintext class name leaked in hardened binary $bin" >&2; exit 1
+  fi
+done
+echo "PASS strings audit: 0 plaintext secrets or Awl class names in hardened binaries"
+
+# 3. Symbol table audit: internal awl_fn_* / awl_m_* symbols present in plain, ABSENT in hardened
+nm "$TMP/plain" | grep -q "verify_license_token"
+for bin in "$TMP/h1" "$TMP/h2" "$TMP/h3"; do
+  if nm "$bin" 2>/dev/null | grep -qE "verify_license_token|compute_secret_checksum|SecretVault|awl_fn_|awl_m_"; then
+    echo "ERROR: internal Awl symbol names leaked in $bin" >&2; exit 1
+  fi
+done
+echo "PASS nm audit: 0 internal Awl function/method symbols in hardened binaries"
+
+# 4. IR audit: verify CFF switch dispatcher, volatile opaque seed, and string decryption calls
+"$AWLC" -O2 --harden-level=3 --harden-seed=42 --emit-llvm \
+  "$REPO_ROOT/tests/abi/harden_e2e.awl" -o "$TMP/h3.ll"
+grep -q "switch i32" "$TMP/h3.ll"
+grep -q "load volatile i64, ptr @awl_harden_opaque_seed" "$TMP/h3.ll"
+grep -q "awl_harden_decrypt_cached" "$TMP/h3.ll"
+grep -q "awl_harden_init_guard" "$TMP/h3.ll"
+echo "PASS LLVM IR hardening audit (CFF switch, volatile opaque seed, string decrypt, guard)"
+
+# 5. Stability sweep across core Awl language suites under max hardening (-O2 --harden-level=3)
+for suite in arrays_strings_e2e closures_e2e inheritance_e2e weak_access_e2e typed_errors_e2e ergonomics_e2e; do
+  "$AWLC" -O2 --harden-level=3 --runtime-lib "$RT" \
+    "$REPO_ROOT/tests/abi/${suite}.awl" -o "$TMP/${suite}_h3"
+  "$TMP/${suite}_h3"
+done
+echo "PASS 6 core E2E suites crash-free under -O2 --harden-level=3"
+
+# 6. Hardened native macOS .app bundles (AwlHello + Liquid Glass AwlGlass)
+"$AWL" bundle "$REPO_ROOT/examples/hello-app/main.awl" \
+  --name AwlHelloH --id org.awl-lang.hello.hardened \
+  --harden-level 3 --harden-anti-debug -O2 --runtime-lib "$RT" \
+  -o "$TMP/AwlHelloH.app"
+codesign --verify --strict "$TMP/AwlHelloH.app"
+AWL_APP_SMOKE_TEST=1 "$TMP/AwlHelloH.app/Contents/MacOS/AwlHelloH"
+
+"$AWL" bundle "$REPO_ROOT/examples/liquid-glass-app/main.awl" \
+  --name AwlGlassH --id org.awl-lang.glass.hardened \
+  --harden-level 3 --harden-anti-debug -O2 --runtime-lib "$RT" \
+  -o "$TMP/AwlGlassH.app"
+codesign --verify --strict "$TMP/AwlGlassH.app"
+if otool -L "$TMP/AwlGlassH.app/Contents/MacOS/AwlGlassH" | grep -qi swift; then
+  echo "ERROR: hardened AwlGlass links Swift runtime" >&2; exit 1
+fi
+if strings "$TMP/AwlGlassH.app/Contents/MacOS/AwlGlassH" | grep -qE "Awl Liquid Glass|Pulse Glass|Toggle Style|Next Tint|Native AppKit"; then
+  echo "ERROR: plaintext Awl UI strings leaked in hardened AwlGlass" >&2; exit 1
+fi
+if nm "$TMP/AwlGlassH.app/Contents/MacOS/AwlGlassH" 2>/dev/null | grep -qE "awl_fn_|awl_m_"; then
+  echo "ERROR: internal Awl symbols leaked in hardened AwlGlass" >&2; exit 1
+fi
+AWL_APP_SMOKE_TEST=1 "$TMP/AwlGlassH.app/Contents/MacOS/AwlGlassH"
+echo "PASS hardened AwlHello.app & Liquid Glass AwlGlass.app (codesign --strict + 0 leaked strings/symbols + live smoke test)"

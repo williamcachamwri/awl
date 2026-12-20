@@ -1668,6 +1668,15 @@ bool generate_code(const IrModule &ir, const TypeRegistry &types,
     mpm.run(mod, mam);
   }
 
+  // Post-optimization binary hardening pass (runs AFTER -O2 so LLVM's mid-level
+  // optimizer cannot fold away control-flow flattening, opaque predicates, MBA,
+  // or compile-time string encryption, then immediately verifies LLVM IR).
+  if (opts.harden.level > 0 || opts.harden.anti_debug) {
+    if (!harden_llvm_module(mod, opts.harden, diags)) {
+      return false;
+    }
+  }
+
   if (opts.emit == EmitKind::LlvmIr) {
     std::string buf;
     llvm::raw_string_ostream os(buf);

@@ -96,4 +96,12 @@ if(AWL_ENABLE_LLVM AND APPLE)
             "$<TARGET_FILE:awlc>"
             "$<TARGET_FILE:awl_runtime>"
   )
+
+  add_test(
+    NAME awl_binary_hardening_integration
+    COMMAND "${CMAKE_SOURCE_DIR}/scripts/run-harden-tests"
+            "$<TARGET_FILE:awl>"
+            "$<TARGET_FILE:awlc>"
+            "$<TARGET_FILE:awl_runtime>"
+  )
 endif()

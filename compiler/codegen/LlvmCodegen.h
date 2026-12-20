@@ -4,6 +4,7 @@
 #include <string>
 
 #include "AwlIR.h"
+#include "BinaryHardener.h"
 #include "DiagnosticEngine.h"
 #include "SourceManager.h"
 
@@ -25,6 +26,7 @@ struct CodegenOptions {
   std::string source_filename;
   std::string source_directory;
   uint32_t debug_line_offset = 0;
+  HardenOptions harden;
 };
 
 // Lowers verified Awl IR into LLVM IR, runs LLVM verification and requested
