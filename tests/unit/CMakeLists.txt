@@ -1,0 +1,5 @@
+add_executable(awl_source_diag_test source_diag_test.cpp)
+target_link_libraries(awl_source_diag_test
+  PRIVATE awl_diagnostics awl_compiler_flags
+)
+add_test(NAME awl_source_diag_test COMMAND awl_source_diag_test)
