@@ -21,3 +21,9 @@ target_link_libraries(awl_sema_test
   PRIVATE awl_sema awl_parser awl_compiler_flags
 )
 add_test(NAME awl_sema_test COMMAND awl_sema_test)
+
+add_executable(awl_ir_opt_test ir_opt_test.cpp)
+target_link_libraries(awl_ir_opt_test
+  PRIVATE awl_optimizer awl_parser awl_compiler_flags
+)
+add_test(NAME awl_ir_opt_test COMMAND awl_ir_opt_test)

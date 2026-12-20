@@ -1,0 +1,194 @@
+#pragma once
+
+#include <cstdint>
+#include <ostream>
+#include <string>
+#include <vector>
+
+#include "Ast.h"
+#include "DiagnosticEngine.h"
+#include "Sema.h"
+#include "TypeSystem.h"
+
+namespace awl {
+
+using ValueId = uint32_t;
+using BlockId = uint32_t;
+constexpr ValueId kInvalidValue = 0xFFFFFFFFu;
+constexpr BlockId kInvalidBlock = 0xFFFFFFFFu;
+
+enum class IrOp : uint8_t {
+  ConstInt = 0,
+  ConstFloat,
+  ConstBool,
+  ConstString,
+  Param,
+  Alloca,
+  Load,
+  Store,
+  FieldPtr,
+
+  AddChecked,
+  SubChecked,
+  MulChecked,
+  DivChecked,
+  RemChecked,
+  AddWrap,
+  SubWrap,
+  MulWrap,
+  FAdd,
+  FSub,
+  FMul,
+  FDiv,
+  Neg,
+  LogNot,
+  BitNot,
+  BitAnd,
+  BitOr,
+  BitXor,
+  Shl,
+  Shr,
+  CmpEq,
+  CmpNe,
+  CmpLt,
+  CmpLe,
+  CmpGt,
+  CmpGe,
+  Cast,
+
+  MoveVal,
+  BorrowBegin,
+  BorrowEnd,
+  Drop,
+  Retain,
+  Release,
+
+  StructInit,
+  StructExtract,
+  CallDirect,
+  CallExtern,
+  PrintInt,
+  PrintFloat,
+  PrintStr,
+
+  ContractReq,
+  ContractEns,
+  AssertCheck,
+  AssumeAxiom,
+
+  // Terminators
+  Ret,
+  Br,
+  CondBr,
+  Unreachable,
+};
+
+inline bool is_terminator(IrOp op) {
+  return op == IrOp::Ret || op == IrOp::Br || op == IrOp::CondBr ||
+         op == IrOp::Unreachable;
+}
+
+inline bool has_side_effects(IrOp op) {
+  switch (op) {
+    case IrOp::Alloca:
+    case IrOp::Store:
+    case IrOp::AddChecked:
+    case IrOp::SubChecked:
+    case IrOp::MulChecked:
+    case IrOp::DivChecked:
+    case IrOp::RemChecked:
+    case IrOp::Shl:
+    case IrOp::Shr:
+    case IrOp::MoveVal:
+    case IrOp::BorrowBegin:
+    case IrOp::BorrowEnd:
+    case IrOp::Drop:
+    case IrOp::Retain:
+    case IrOp::Release:
+    case IrOp::CallDirect:
+    case IrOp::CallExtern:
+    case IrOp::PrintInt:
+    case IrOp::PrintFloat:
+    case IrOp::PrintStr:
+    case IrOp::ContractReq:
+    case IrOp::ContractEns:
+    case IrOp::AssertCheck:
+    case IrOp::AssumeAxiom:
+    case IrOp::Ret:
+    case IrOp::Br:
+    case IrOp::CondBr:
+    case IrOp::Unreachable:
+      return true;
+    default:
+      return false;
+  }
+}
+
+struct IrInst {
+  IrOp op = IrOp::Unreachable;
+  ValueId result = kInvalidValue;
+  TypeId type = kInvalidTypeId;
+  SourceSpan span;
+
+  uint64_t int_imm = 0;
+  double float_imm = 0.0;
+  bool bool_imm = false;
+  uint32_t aux_index = 0;  // field index, string literal index, param index, or bool flag
+  std::string callee_name;
+  std::vector<ValueId> operands;
+  BlockId target_bb = kInvalidBlock;
+  BlockId else_bb = kInvalidBlock;
+};
+
+struct IrBlock {
+  BlockId id = 0;
+  std::string name;
+  std::vector<IrInst> insts;
+};
+
+struct IrParam {
+  std::string name;
+  TypeId type = kInvalidTypeId;
+  OwnershipMod ownership = OwnershipMod::Default;
+};
+
+struct IrFunction {
+  std::string name;
+  std::string link_name;
+  uint32_t flags = 0;
+  bool is_extern = false;
+  bool is_verified = false;
+  std::vector<IrParam> params;
+  TypeId return_type = kInvalidTypeId;
+  std::vector<IrBlock> blocks;
+  std::vector<TypeId> value_types;
+  SourceSpan span;
+
+  ValueId new_value(TypeId ty) {
+    ValueId id = static_cast<ValueId>(value_types.size());
+    value_types.push_back(ty);
+    return id;
+  }
+  BlockId new_block(std::string bname) {
+    BlockId id = static_cast<BlockId>(blocks.size());
+    blocks.push_back(IrBlock{id, std::move(bname), {}});
+    return id;
+  }
+};
+
+struct IrModule {
+  std::vector<std::string> string_literals;
+  std::vector<IrFunction> functions;
+  std::vector<TypeId> struct_types;
+};
+
+IrModule lower_to_ir(const ModuleAst &mod, const SemaResult &sema,
+                     const StringInterner &interner, const TypeRegistry &types,
+                     DiagnosticEngine &diags);
+
+bool verify_ir(const IrModule &ir, const TypeRegistry &types,
+               DiagnosticEngine &diags);
+
+void print_ir(const IrModule &ir, const TypeRegistry &types, std::ostream &os);
+
+}  // namespace awl
