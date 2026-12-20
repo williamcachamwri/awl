@@ -133,4 +133,58 @@ AWL_TEST(optimizer_does_not_fold_overflowing_checked_add) {
   AWL_CHECK_EQ(st.constants_folded, 0u);
 }
 
+AWL_TEST(ir_classes_methods_arc_and_borrow_suppression) {
+  SourceManager sm;
+  StringInterner interner;
+  DiagnosticEngine diags;
+  TypeRegistry types(interner);
+
+  auto id = sm.add_buffer(
+      "arc.awl",
+      "final class Node {\n"
+      "  var value: Int64\n"
+      "  var next: Node?\n"
+      "  init(value: Int64, next: Node?) {\n"
+      "    self.value = value\n"
+      "    self.next = next\n"
+      "  }\n"
+      "  func doubled() -> Int64 { return self.value * 2 }\n"
+      "}\n"
+      "func readBorrowing(node: borrow Node) -> Int64 {\n"
+      "  return node.doubled()\n"
+      "}\n"
+      "func makeAndSum() -> Int64 {\n"
+      "  let a = Node(value: 21, next: nil)\n"
+      "  return readBorrowing(node: borrow a)\n"
+      "}\n");
+  Lexer lex(sm, *id, interner, diags);
+  Parser parser(sm, *id, lex.lex_all(), interner, diags);
+  ModuleAst mod = parser.parse_module();
+  Sema sema(mod, interner, types, diags);
+  SemaResult sres = sema.analyze();
+  AWL_CHECK(!diags.has_errors());
+
+  IrModule ir = lower_to_ir(mod, sres, interner, types, diags);
+  AWL_CHECK(verify_ir(ir, types, diags));
+  AWL_CHECK(!diags.has_errors());
+
+  // Verify synthesized awl_deinit_Node exists and readBorrowing has ZERO retain/release
+  bool saw_deinit = false;
+  bool saw_borrow_fn = false;
+  for (const IrFunction &fn : ir.functions) {
+    if (fn.link_name == "awl_deinit_Node") saw_deinit = true;
+    if (fn.link_name == "awl_fn_readBorrowing") {
+      saw_borrow_fn = true;
+      for (const IrBlock &bb : fn.blocks) {
+        for (const IrInst &inst : bb.insts) {
+          AWL_CHECK(inst.op != IrOp::Retain);
+          AWL_CHECK(inst.op != IrOp::Release);
+        }
+      }
+    }
+  }
+  AWL_CHECK(saw_deinit);
+  AWL_CHECK(saw_borrow_fn);
+}
+
 int main() { return awl::test::run_all_tests(); }

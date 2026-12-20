@@ -41,7 +41,9 @@ class LlvmEmitter {
   bool emit_module() {
     declare_runtime_helpers();
     build_struct_types();
+    build_class_types();
     declare_functions();
+    build_class_descriptors();
     for (const IrFunction &fn : ir_.functions) {
       if (!fn.is_extern) {
         if (!emit_function(fn)) return false;
@@ -70,6 +72,12 @@ class LlvmEmitter {
       case TypeKind::RawPtr:
       case TypeKind::ObjCId:
       case TypeKind::Class: return llvm::PointerType::getUnqual(ctx_);
+      case TypeKind::Optional:
+        if (types_.is_niche_optional(tid)) {
+          return llvm::PointerType::getUnqual(ctx_);
+        }
+        return llvm::StructType::get(ctx_, {llvm::Type::getInt1Ty(ctx_),
+                                            lower_type(ti.inner)});
       case TypeKind::Enum: return llvm::Type::getInt32Ty(ctx_);
       case TypeKind::Struct: {
         auto it = struct_tys_.find(tid);
@@ -83,11 +91,15 @@ class LlvmEmitter {
 
   void declare_runtime_helpers() {
     llvm::Type *void_ty = llvm::Type::getVoidTy(ctx_);
+    llvm::Type *i32_ty = llvm::Type::getInt32Ty(ctx_);
     llvm::Type *i64_ty = llvm::Type::getInt64Ty(ctx_);
     llvm::Type *f64_ty = llvm::Type::getDoubleTy(ctx_);
     llvm::Type *ptr_ty = llvm::PointerType::getUnqual(ctx_);
 
     string_ty_ = llvm::StructType::create(ctx_, {ptr_ty, i64_ty}, "awl.String");
+    obj_hdr_ty_ = llvm::StructType::create(ctx_, {ptr_ty, i64_ty}, "awl.ObjectHeader");
+    type_desc_ty_ = llvm::StructType::create(
+        ctx_, {ptr_ty, i32_ty, i32_ty, ptr_ty}, "awl.TypeDescriptor");
 
     trap_overflow_ = mod_.getOrInsertFunction(
         "awl_trap_overflow", llvm::FunctionType::get(void_ty, false));
@@ -104,6 +116,13 @@ class LlvmEmitter {
         "awl_print_f64", llvm::FunctionType::get(void_ty, {f64_ty}, false));
     print_str_ = mod_.getOrInsertFunction(
         "awl_print_str", llvm::FunctionType::get(void_ty, {ptr_ty, i64_ty}, false));
+
+    alloc_object_ = mod_.getOrInsertFunction(
+        "awl_alloc_object", llvm::FunctionType::get(ptr_ty, {ptr_ty}, false));
+    retain_fn_ = mod_.getOrInsertFunction(
+        "awl_retain", llvm::FunctionType::get(void_ty, {ptr_ty}, false));
+    release_fn_ = mod_.getOrInsertFunction(
+        "awl_release", llvm::FunctionType::get(void_ty, {ptr_ty}, false));
   }
 
   void build_struct_types() {
@@ -116,6 +135,51 @@ class LlvmEmitter {
       field_tys.reserve(ti.fields.size());
       for (const auto &f : ti.fields) field_tys.push_back(lower_type(f.type));
       struct_tys_[tid]->setBody(field_tys, /*isPacked=*/false);
+    }
+  }
+
+  void build_class_types() {
+    for (TypeId tid : ir_.class_types) {
+      class_tys_[tid] = llvm::StructType::create(ctx_, "awl.class." + types_.format_type(tid));
+    }
+    for (TypeId tid : ir_.class_types) {
+      const TypeInfo &ti = types_.info(tid);
+      std::vector<llvm::Type *> field_tys;
+      field_tys.reserve(ti.fields.size() + 1);
+      field_tys.push_back(obj_hdr_ty_);
+      for (const auto &f : ti.fields) field_tys.push_back(lower_type(f.type));
+      class_tys_[tid]->setBody(field_tys, /*isPacked=*/false);
+    }
+  }
+
+  void build_class_descriptors() {
+    llvm::Type *i32_ty = llvm::Type::getInt32Ty(ctx_);
+    llvm::Type *ptr_ty = llvm::PointerType::getUnqual(ctx_);
+    for (TypeId tid : ir_.class_types) {
+      const TypeInfo &ti = types_.info(tid);
+      std::string cname = types_.format_type(tid);
+      llvm::Constant *name_arr = llvm::ConstantDataArray::getString(ctx_, cname, true);
+      auto *name_gv = new llvm::GlobalVariable(
+          mod_, name_arr->getType(), true, llvm::GlobalValue::PrivateLinkage,
+          name_arr, "awl.cname." + cname);
+      name_gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+
+      std::string deinit_sym = "awl_deinit_" + cname;
+      llvm::Constant *deinit_ptr = llvm::ConstantPointerNull::get(
+          llvm::cast<llvm::PointerType>(ptr_ty));
+      auto dit = funcs_.find(deinit_sym);
+      if (dit != funcs_.end()) deinit_ptr = dit->second;
+
+      uint32_t inst_size = ti.instance_size < 16 ? 16u : ti.instance_size;
+      uint32_t inst_align = ti.instance_align < 8 ? 8u : ti.instance_align;
+      llvm::Constant *init = llvm::ConstantStruct::get(
+          type_desc_ty_,
+          {name_gv, llvm::ConstantInt::get(i32_ty, inst_size),
+           llvm::ConstantInt::get(i32_ty, inst_align), deinit_ptr});
+      auto *desc_gv = new llvm::GlobalVariable(
+          mod_, type_desc_ty_, true, llvm::GlobalValue::InternalLinkage,
+          init, "awl.desc." + cname);
+      class_descs_[tid] = desc_gv;
     }
   }
 
@@ -137,6 +201,9 @@ class LlvmEmitter {
           fty, llvm::Function::ExternalLinkage, sym, mod_);
       if (fn.return_type == types_.bool_ty()) {
         lf->addRetAttr(llvm::Attribute::ZExt);
+      }
+      if (has_flag(fn.flags, DeclFlags::NoInline)) {
+        lf->addFnAttr(llvm::Attribute::NoInline);
       }
       funcs_[fn.link_name] = lf;
 
@@ -284,6 +351,9 @@ class LlvmEmitter {
             res = builder_.CreateInsertValue(agg, len, 1);
             break;
           }
+          case IrOp::ConstNull:
+            res = llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(ctx_));
+            break;
           case IrOp::Param:
             res = lf->getArg(inst.aux_index);
             break;
@@ -305,6 +375,23 @@ class LlvmEmitter {
             res = builder_.CreateStructGEP(sty, vals[inst.operands[0]], inst.aux_index);
             break;
           }
+          case IrOp::AllocObject:
+            res = builder_.CreateCall(alloc_object_, {class_descs_.at(inst.type)});
+            break;
+          case IrOp::ClassFieldPtr: {
+            TypeId base_ty = fn.value_types[inst.operands[0]];
+            res = builder_.CreateStructGEP(class_tys_.at(base_ty),
+                                           vals[inst.operands[0]],
+                                           inst.aux_index + 1);
+            break;
+          }
+          case IrOp::IsNotNull:
+            res = builder_.CreateIsNotNull(vals[inst.operands[0]]);
+            break;
+          case IrOp::WrapNiche:
+          case IrOp::UnwrapNiche:
+            res = vals[inst.operands[0]];
+            break;
           case IrOp::AddChecked:
           case IrOp::SubChecked:
           case IrOp::MulChecked:
@@ -473,14 +560,18 @@ class LlvmEmitter {
             builder_.SetInsertPoint(ok_bb);
             break;
           }
+          case IrOp::Retain:
+            builder_.CreateCall(retain_fn_, {vals[inst.operands[0]]});
+            break;
+          case IrOp::Release:
+            builder_.CreateCall(release_fn_, {vals[inst.operands[0]]});
+            break;
           case IrOp::ContractReq:
           case IrOp::ContractEns:
           case IrOp::AssumeAxiom:
           case IrOp::BorrowBegin:
           case IrOp::BorrowEnd:
           case IrOp::Drop:
-          case IrOp::Retain:
-          case IrOp::Release:
             break;
           case IrOp::Ret:
             if (inst.operands.empty()) builder_.CreateRetVoid();
@@ -510,6 +601,8 @@ class LlvmEmitter {
   llvm::IRBuilder<> builder_;
 
   llvm::StructType *string_ty_ = nullptr;
+  llvm::StructType *obj_hdr_ty_ = nullptr;
+  llvm::StructType *type_desc_ty_ = nullptr;
   llvm::FunctionCallee trap_overflow_;
   llvm::FunctionCallee trap_div_zero_;
   llvm::FunctionCallee trap_shift_;
@@ -517,7 +610,12 @@ class LlvmEmitter {
   llvm::FunctionCallee print_i64_;
   llvm::FunctionCallee print_f64_;
   llvm::FunctionCallee print_str_;
+  llvm::FunctionCallee alloc_object_;
+  llvm::FunctionCallee retain_fn_;
+  llvm::FunctionCallee release_fn_;
   std::unordered_map<TypeId, llvm::StructType *> struct_tys_;
+  std::unordered_map<TypeId, llvm::StructType *> class_tys_;
+  std::unordered_map<TypeId, llvm::GlobalVariable *> class_descs_;
   std::unordered_map<std::string, llvm::Function *> funcs_;
 };
 

@@ -33,3 +33,10 @@ if otool -L "$TMP/appkit_window" | grep -qi "swift"; then
   exit 1
 fi
 "$TMP/appkit_window"
+
+# 4. Native class allocation, deinit, ARC lifetime, borrow & move suppression (-O0 and -O2)
+"$AWLC" -O0 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/class_arc_e2e.awl" -o "$TMP/class_arc_O0"
+"$TMP/class_arc_O0"
+"$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/class_arc_e2e.awl" -o "$TMP/class_arc_O2"
+"$TMP/class_arc_O2"
+echo "PASS native class ARC, deinit, borrow, and move tests (-O0 and -O2)"

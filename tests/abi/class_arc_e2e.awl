@@ -1,0 +1,153 @@
+extern func awl_debug_retain_ops() -> UInt64;
+extern func awl_debug_release_ops() -> UInt64;
+extern func awl_debug_live_objects() -> UInt64;
+extern func awl_debug_reset_counters();
+
+final class Counter {
+  var count: Int64
+  init(initial: Int64) {
+    self.count = initial
+  }
+}
+
+final class Tracked {
+  var id: Int64
+  var counter: Counter
+  init(id: Int64, counter: Counter) {
+    self.id = id
+    self.counter = counter
+  }
+  deinit {
+    self.counter.count += 1
+  }
+}
+
+final class Node {
+  var value: Int64
+  var next: Node?
+  init(value: Int64, next: Node?) {
+    self.value = value
+    self.next = next
+  }
+  func doubled() -> Int64 {
+    return self.value * 2
+  }
+}
+
+@inline(never)
+func readBorrowing(node: borrow Node) -> Int64 {
+  return node.value
+}
+
+@inline(never)
+func consumeNode(node: move Node) -> Int64 {
+  return node.doubled()
+}
+
+@inline(never)
+func sumList(_ head: Node?) -> Int64 {
+  var cur: Node? = head
+  var total: Int64 = 0
+  while let n = cur {
+    total = total &+ n.value
+    cur = n.next
+  }
+  return total
+}
+
+@inline(never)
+func sumFirstFive(_ head: Node?) -> Int64 {
+  var cur: Node? = head
+  var total: Int64 = 0
+  var count: Int64 = 0
+  while let n = cur {
+    total = total &+ n.value
+    count += 1
+    if count == 5 {
+      break
+    }
+    cur = n.next
+  }
+  return total
+}
+
+func runDeinitAndMoveTests() {
+  let c = Counter(initial: 0)
+  if true {
+    let t1 = Tracked(id: 1, counter: c)
+    let t2 = Tracked(id: 2, counter: c)
+    assert t1.id + t2.id == 3
+  }
+  assert c.count == 2
+
+  let single = Node(value: 21, next: nil)
+  unsafe {
+    awl_debug_reset_counters()
+  }
+  var acc: Int64 = 0
+  var i: Int64 = 0
+  while i < 1000 {
+    acc += readBorrowing(node: borrow single)
+    i += 1
+  }
+  assert acc == 21000
+  var borrow_retains: UInt64 = 1
+  var borrow_releases: UInt64 = 1
+  unsafe {
+    borrow_retains = awl_debug_retain_ops()
+    borrow_releases = awl_debug_release_ops()
+  }
+  assert borrow_retains == 0
+  assert borrow_releases == 0
+
+  unsafe {
+    awl_debug_reset_counters()
+  }
+  let doubled = consumeNode(node: move single)
+  assert doubled == 42
+  var move_retains: UInt64 = 1
+  var move_releases: UInt64 = 0
+  unsafe {
+    move_retains = awl_debug_retain_ops()
+    move_releases = awl_debug_release_ops()
+  }
+  assert move_retains == 0
+  assert move_releases == 1
+}
+
+func runLinkedListTest() {
+  var head: Node? = nil
+  var i: Int64 = 1
+  while i <= 10000 {
+    head = Node(value: i, next: head)
+    i += 1
+  }
+  let total = sumList(head)
+  assert total == 50005000
+
+  let partial = sumFirstFive(head)
+  assert partial == 10000 + 9999 + 9998 + 9997 + 9996
+
+  if let first = head {
+    assert readBorrowing(node: borrow first) == 10000
+  } else {
+    assert false
+  }
+}
+
+func main() -> Int32 {
+  runDeinitAndMoveTests()
+  var live_after_deinit: UInt64 = 99
+  unsafe {
+    live_after_deinit = awl_debug_live_objects()
+  }
+  assert live_after_deinit == 0
+
+  runLinkedListTest()
+  var live_after_list: UInt64 = 99
+  unsafe {
+    live_after_list = awl_debug_live_objects()
+  }
+  assert live_after_list == 0
+  return 0
+}

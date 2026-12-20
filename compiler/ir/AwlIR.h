@@ -22,11 +22,17 @@ enum class IrOp : uint8_t {
   ConstFloat,
   ConstBool,
   ConstString,
+  ConstNull,
   Param,
   Alloca,
   Load,
   Store,
   FieldPtr,
+  AllocObject,
+  ClassFieldPtr,
+  IsNotNull,
+  WrapNiche,
+  UnwrapNiche,
 
   AddChecked,
   SubChecked,
@@ -92,6 +98,7 @@ inline bool is_terminator(IrOp op) {
 inline bool has_side_effects(IrOp op) {
   switch (op) {
     case IrOp::Alloca:
+    case IrOp::AllocObject:
     case IrOp::Store:
     case IrOp::AddChecked:
     case IrOp::SubChecked:
@@ -181,6 +188,7 @@ struct IrModule {
   std::vector<std::string> string_literals;
   std::vector<IrFunction> functions;
   std::vector<TypeId> struct_types;
+  std::vector<TypeId> class_types;
 };
 
 IrModule lower_to_ir(const ModuleAst &mod, const SemaResult &sema,

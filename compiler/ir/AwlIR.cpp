@@ -1,6 +1,7 @@
 #include "AwlIR.h"
 
 #include <unordered_map>
+#include <utility>
 
 namespace awl {
 
@@ -12,11 +13,17 @@ const char *op_name(IrOp op) {
     case IrOp::ConstFloat: return "const_float";
     case IrOp::ConstBool: return "const_bool";
     case IrOp::ConstString: return "const_str";
+    case IrOp::ConstNull: return "const_null";
     case IrOp::Param: return "param";
     case IrOp::Alloca: return "alloc_stack";
     case IrOp::Load: return "load";
     case IrOp::Store: return "store";
     case IrOp::FieldPtr: return "field_ptr";
+    case IrOp::AllocObject: return "alloc_object";
+    case IrOp::ClassFieldPtr: return "class_field_ptr";
+    case IrOp::IsNotNull: return "is_not_null";
+    case IrOp::WrapNiche: return "wrap_niche";
+    case IrOp::UnwrapNiche: return "unwrap_niche";
     case IrOp::AddChecked: return "add_checked";
     case IrOp::SubChecked: return "sub_checked";
     case IrOp::MulChecked: return "mul_checked";
@@ -83,9 +90,27 @@ class IrLowerer {
       const Decl &d = mod_.decls[did];
       if (d.kind == DeclKind::Struct) {
         auto it = sema_.named_types.find(d.name);
-        if (it != sema_.named_types.end()) out.struct_types.push_back(it->second);
-      }
-      if (d.kind == DeclKind::Func) {
+        if (it != sema_.named_types.end()) {
+          out.struct_types.push_back(it->second);
+          for (DeclId mem_id : d.members) {
+            if (mod_.decls[mem_id].kind == DeclKind::Func) {
+              out.functions.push_back(lower_func(mem_id, mod_.decls[mem_id]));
+            }
+          }
+        }
+      } else if (d.kind == DeclKind::Class) {
+        auto it = sema_.named_types.find(d.name);
+        if (it != sema_.named_types.end()) {
+          TypeId ctid = it->second;
+          out.class_types.push_back(ctid);
+          for (DeclId mem_id : d.members) {
+            if (mod_.decls[mem_id].kind == DeclKind::Func) {
+              out.functions.push_back(lower_func(mem_id, mod_.decls[mem_id]));
+            }
+          }
+          out.functions.push_back(synthesize_class_deinit(ctid, d.span));
+        }
+      } else if (d.kind == DeclKind::Func) {
         out.functions.push_back(lower_func(did, d));
       }
     }
@@ -97,12 +122,21 @@ class IrLowerer {
     ValueId addr = kInvalidValue;
     TypeId type = kInvalidTypeId;
     bool is_inout_param = false;
+    bool is_owned_arc = false;
+  };
+
+  struct ScopeFrame {
+    std::unordered_map<SymbolId, LocalSlot> locals;
+    std::vector<LocalSlot> owned_arc_slots;
   };
 
   struct LoopTargets {
     BlockId header = kInvalidBlock;
     BlockId exit = kInvalidBlock;
+    size_t scope_depth = 0;
   };
+
+  bool is_arc(TypeId ty) const { return types_.is_awl_refcounted(ty); }
 
   IrBlock &cur_block() { return fn_->blocks[cur_bb_]; }
 
@@ -115,17 +149,170 @@ class IrLowerer {
     if (!cur_terminated()) cur_block().insts.push_back(std::move(inst));
   }
 
+  ValueId emit_const_null(TypeId ty, SourceSpan sp) {
+    ValueId r = fn_->new_value(ty);
+    IrInst cn;
+    cn.op = IrOp::ConstNull;
+    cn.result = r;
+    cn.type = ty;
+    cn.span = sp;
+    emit(std::move(cn));
+    return r;
+  }
+
+  void emit_retain(ValueId v, TypeId ty, SourceSpan sp) {
+    if (!is_arc(ty) || v == kInvalidValue) return;
+    IrInst r;
+    r.op = IrOp::Retain;
+    r.type = ty;
+    r.operands = {v};
+    r.span = sp;
+    emit(std::move(r));
+  }
+
+  void emit_release(ValueId v, TypeId ty, SourceSpan sp) {
+    if (!is_arc(ty) || v == kInvalidValue) return;
+    IrInst r;
+    r.op = IrOp::Release;
+    r.type = ty;
+    r.operands = {v};
+    r.span = sp;
+    emit(std::move(r));
+  }
+
+  ValueId coerce_niche(ValueId v, TypeId from_ty, TypeId to_ty, SourceSpan sp) {
+    if (v == kInvalidValue || from_ty == to_ty || to_ty == kInvalidTypeId) {
+      return v;
+    }
+    if (types_.is_niche_optional(to_ty) && types_.info(to_ty).inner == from_ty) {
+      ValueId r = fn_->new_value(to_ty);
+      IrInst w;
+      w.op = IrOp::WrapNiche;
+      w.result = r;
+      w.type = to_ty;
+      w.operands = {v};
+      w.span = sp;
+      emit(std::move(w));
+      return r;
+    }
+    return v;
+  }
+
   void push_scope() { scopes_.emplace_back(); }
-  void pop_scope() {
-    if (!scopes_.empty()) scopes_.pop_back();
+
+  void emit_scope_releases(size_t keep_depth, SourceSpan sp) {
+    if (cur_terminated()) return;
+    for (size_t i = scopes_.size(); i > keep_depth; --i) {
+      const auto &slots = scopes_[i - 1].owned_arc_slots;
+      for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
+        ValueId cur = fn_->new_value(it->type);
+        IrInst ld;
+        ld.op = IrOp::Load;
+        ld.result = cur;
+        ld.type = it->type;
+        ld.operands = {it->addr};
+        ld.span = sp;
+        emit(std::move(ld));
+        emit_release(cur, it->type, sp);
+      }
+    }
+  }
+
+  void pop_scope(SourceSpan sp) {
+    if (scopes_.empty()) return;
+    if (!cur_terminated()) {
+      emit_scope_releases(scopes_.size() - 1, sp);
+    }
+    scopes_.pop_back();
+  }
+
+  void flush_stmt_temps(SourceSpan sp) {
+    if (stmt_temps_.empty()) return;
+    if (!cur_terminated()) {
+      for (auto it = stmt_temps_.rbegin(); it != stmt_temps_.rend(); ++it) {
+        emit_release(it->first, it->second, sp);
+      }
+    }
+    stmt_temps_.clear();
   }
 
   const LocalSlot *lookup_local(SymbolId name) const {
     for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
-      auto f = it->find(name);
-      if (f != it->end()) return &f->second;
+      auto f = it->locals.find(name);
+      if (f != it->locals.end()) return &f->second;
     }
     return nullptr;
+  }
+
+  IrFunction synthesize_class_deinit(TypeId ctid, SourceSpan sp) {
+    const TypeInfo &ti = types_.info(ctid);
+    std::string cname = types_.format_type(ctid);
+    IrFunction fn;
+    fn.name = "deinit_" + cname;
+    fn.link_name = "awl_deinit_" + cname;
+    fn.return_type = types_.void_ty();
+    fn.span = sp;
+    fn.params.push_back(IrParam{"self", ctid, OwnershipMod::Borrow});
+
+    fn_ = &fn;
+    cur_bb_ = fn.new_block("entry");
+
+    ValueId self_v = fn.new_value(ctid);
+    IrInst pi;
+    pi.op = IrOp::Param;
+    pi.result = self_v;
+    pi.type = ctid;
+    pi.aux_index = 0;
+    pi.span = sp;
+    emit(std::move(pi));
+
+    // Run user-defined deinit first while fields are still live.
+    auto user_it = sema_.deinits.find(ctid);
+    if (user_it != sema_.deinits.end()) {
+      const FuncSig &dsig = sema_.func_sigs.at(user_it->second);
+      IrInst call;
+      call.op = IrOp::CallDirect;
+      call.type = types_.void_ty();
+      call.callee_name = dsig.link_name;
+      call.operands = {self_v};
+      call.span = sp;
+      emit(std::move(call));
+    }
+
+    // Release every strong refcounted field.
+    for (uint32_t idx = 0; idx < ti.fields.size(); ++idx) {
+      const FieldLayout &fl = ti.fields[idx];
+      if (fl.is_weak || !is_arc(fl.type)) continue;
+      ValueId fp = fn.new_value(fl.type);
+      IrInst gep;
+      gep.op = IrOp::ClassFieldPtr;
+      gep.result = fp;
+      gep.type = fl.type;
+      gep.aux_index = idx;
+      gep.operands = {self_v};
+      gep.span = sp;
+      emit(std::move(gep));
+
+      ValueId fv = fn.new_value(fl.type);
+      IrInst ld;
+      ld.op = IrOp::Load;
+      ld.result = fv;
+      ld.type = fl.type;
+      ld.operands = {fp};
+      ld.span = sp;
+      emit(std::move(ld));
+
+      emit_release(fv, fl.type, sp);
+    }
+
+    IrInst r;
+    r.op = IrOp::Ret;
+    r.type = types_.void_ty();
+    r.span = sp;
+    emit(std::move(r));
+
+    fn_ = nullptr;
+    return fn;
   }
 
   IrFunction lower_func(DeclId did, const Decl &d) {
@@ -138,6 +325,11 @@ class IrLowerer {
     fn.is_verified = has_flag(d.flags, DeclFlags::Verified);
     fn.return_type = sig.return_type;
     fn.span = d.span;
+
+    bool has_self = (sig.owner_type != kInvalidTypeId);
+    if (has_self) {
+      fn.params.push_back(IrParam{"self", sig.owner_type, OwnershipMod::Borrow});
+    }
     for (size_t i = 0; i < sig.param_types.size(); ++i) {
       fn.params.push_back(IrParam{std::string(interner_.str(sig.param_names[i])),
                                   sig.param_types[i], sig.param_ownership[i]});
@@ -147,44 +339,83 @@ class IrLowerer {
     fn_ = &fn;
     scopes_.clear();
     loops_.clear();
+    stmt_temps_.clear();
+    self_slot_ = LocalSlot{};
     cur_bb_ = fn.new_block("entry");
     push_scope();
 
-    for (size_t i = 0; i < sig.param_types.size(); ++i) {
-      ValueId pval = fn.new_value(sig.param_types[i]);
+    uint32_t arg_idx = 0;
+    if (has_self) {
+      ValueId pval = fn.new_value(sig.owner_type);
       IrInst pi;
       pi.op = IrOp::Param;
       pi.result = pval;
-      pi.type = sig.param_types[i];
-      pi.aux_index = static_cast<uint32_t>(i);
+      pi.type = sig.owner_type;
+      pi.aux_index = arg_idx++;
+      pi.span = d.span;
+      emit(std::move(pi));
+
+      ValueId slot = fn.new_value(sig.owner_type);
+      IrInst alloc;
+      alloc.op = IrOp::Alloca;
+      alloc.result = slot;
+      alloc.type = sig.owner_type;
+      alloc.span = d.span;
+      emit(std::move(alloc));
+
+      IrInst st;
+      st.op = IrOp::Store;
+      st.type = sig.owner_type;
+      st.operands = {slot, pval};
+      st.span = d.span;
+      emit(std::move(st));
+
+      self_slot_ = LocalSlot{slot, sig.owner_type, false, false};
+    }
+
+    for (size_t i = 0; i < sig.param_types.size(); ++i) {
+      TypeId pty = sig.param_types[i];
+      ValueId pval = fn.new_value(pty);
+      IrInst pi;
+      pi.op = IrOp::Param;
+      pi.result = pval;
+      pi.type = pty;
+      pi.aux_index = arg_idx++;
       pi.span = d.params[i].span;
       emit(std::move(pi));
 
       if (sig.param_ownership[i] == OwnershipMod::Inout) {
         // Inout parameter is already a pointer to caller storage.
-        scopes_.back()[sig.param_names[i]] = LocalSlot{pval, sig.param_types[i], true};
+        scopes_.back().locals[sig.param_names[i]] =
+            LocalSlot{pval, pty, true, false};
       } else {
-        ValueId slot = fn.new_value(sig.param_types[i]);
+        ValueId slot = fn.new_value(pty);
         IrInst alloc;
         alloc.op = IrOp::Alloca;
         alloc.result = slot;
-        alloc.type = sig.param_types[i];
+        alloc.type = pty;
         alloc.span = d.params[i].span;
         emit(std::move(alloc));
 
         IrInst st;
         st.op = IrOp::Store;
-        st.type = sig.param_types[i];
+        st.type = pty;
         st.operands = {slot, pval};
         st.span = d.params[i].span;
         emit(std::move(st));
 
-        scopes_.back()[sig.param_names[i]] = LocalSlot{slot, sig.param_types[i], false};
+        // Move ARC parameters transfer +1 ownership to callee; borrow and default
+        // immutable ARC parameters use +0 guaranteed convention (zero retain/release).
+        bool owned = (sig.param_ownership[i] == OwnershipMod::Move) && is_arc(pty);
+        LocalSlot ls{slot, pty, false, owned};
+        scopes_.back().locals[sig.param_names[i]] = ls;
+        if (owned) scopes_.back().owned_arc_slots.push_back(ls);
       }
     }
 
     for (ExprId req : d.requires_clauses) {
       ValueId cv = lower_expr(req);
+      flush_stmt_temps(mod_.exprs[req].span);
       if (cv != kInvalidValue) {
         IrInst ci;
         ci.op = IrOp::ContractReq;
@@ -199,6 +430,7 @@ class IrLowerer {
 
     if (!cur_terminated()) {
       if (fn.return_type == types_.void_ty()) {
+        emit_scope_releases(0, d.span);
         IrInst r;
         r.op = IrOp::Ret;
         r.type = types_.void_ty();
@@ -213,7 +445,7 @@ class IrLowerer {
       }
     }
 
-    pop_scope();
+    scopes_.pop_back();
     fn_ = nullptr;
     return fn;
   }
@@ -224,13 +456,30 @@ class IrLowerer {
       const LocalSlot *slot = lookup_local(e.ident);
       return slot ? slot->addr : kInvalidValue;
     }
+    if (e.kind == ExprKind::Self) {
+      return self_slot_.addr;
+    }
     if (e.kind == ExprKind::Member) {
-      ValueId base_addr = lower_lvalue_addr(e.lhs);
       auto fit = sema_.member_field_idx.find(eid);
-      if (base_addr == kInvalidValue || fit == sema_.member_field_idx.end()) {
-        return kInvalidValue;
-      }
+      if (fit == sema_.member_field_idx.end()) return kInvalidValue;
+      TypeId base_ty = sema_.expr_types[e.lhs];
       TypeId fty = sema_.expr_types[eid];
+      if (types_.info(base_ty).kind == TypeKind::Class) {
+        ValueId obj = lower_expr(e.lhs);
+        if (obj == kInvalidValue) return kInvalidValue;
+        ValueId res = fn_->new_value(fty);
+        IrInst fp;
+        fp.op = IrOp::ClassFieldPtr;
+        fp.result = res;
+        fp.type = fty;
+        fp.aux_index = fit->second;
+        fp.operands = {obj};
+        fp.span = e.span;
+        emit(std::move(fp));
+        return res;
+      }
+      ValueId base_addr = lower_lvalue_addr(e.lhs);
+      if (base_addr == kInvalidValue) return kInvalidValue;
       ValueId res = fn_->new_value(fty);
       IrInst fp;
       fp.op = IrOp::FieldPtr;
@@ -245,6 +494,61 @@ class IrLowerer {
     return kInvalidValue;
   }
 
+  // Produces a +1 owned value for ARC types (or normal value for non-ARC types).
+  // Does NOT register in stmt_temps_ because the caller assumes ownership.
+  ValueId lower_owned_expr(ExprId eid, TypeId target_ty) {
+    if (eid == kInvalidExpr) return kInvalidValue;
+    const Expr &e = mod_.exprs[eid];
+    TypeId ety = sema_.expr_types[eid];
+
+    if (!is_arc(target_ty) && !is_arc(ety)) {
+      return lower_expr(eid);
+    }
+
+    if (e.kind == ExprKind::NilLit) {
+      return emit_const_null(target_ty, e.span);
+    }
+
+    // Explicit `move x` on a local owned ARC slot transfers +1 without retain/release!
+    if (e.kind == ExprKind::Unary && e.unary_op == UnaryOp::Move) {
+      const Expr &inner = mod_.exprs[e.lhs];
+      if (inner.kind == ExprKind::Ident) {
+        const LocalSlot *slot = lookup_local(inner.ident);
+        if (slot && slot->is_owned_arc) {
+          ValueId v = fn_->new_value(slot->type);
+          IrInst ld;
+          ld.op = IrOp::Load;
+          ld.result = v;
+          ld.type = slot->type;
+          ld.operands = {slot->addr};
+          ld.span = e.span;
+          emit(std::move(ld));
+
+          ValueId z = emit_const_null(slot->type, e.span);
+          IrInst st;
+          st.op = IrOp::Store;
+          st.type = slot->type;
+          st.operands = {slot->addr, z};
+          st.span = e.span;
+          emit(std::move(st));
+          return coerce_niche(v, slot->type, target_ty, e.span);
+        }
+      }
+      return lower_owned_expr(e.lhs, target_ty);
+    }
+
+    // Call producing an ARC value already returns +1 owned.
+    if (e.kind == ExprKind::Call) {
+      ValueId v = lower_call_raw(e, eid);
+      return coerce_niche(v, ety, target_ty, e.span);
+    }
+
+    // Ident, Self, or Member: load borrowed pointer and retain +1.
+    ValueId v = lower_expr(eid);
+    emit_retain(v, ety, e.span);
+    return coerce_niche(v, ety, target_ty, e.span);
+  }
+
   void lower_stmt(StmtId sid) {
     if (sid == kInvalidStmt || cur_terminated()) return;
     const Stmt &s = mod_.stmts[sid];
@@ -256,7 +560,7 @@ class IrLowerer {
           lower_stmt(child);
           if (cur_terminated()) break;
         }
-        pop_scope();
+        pop_scope(s.span);
         break;
       case StmtKind::VarDecl: {
         TypeId ty = sema_.stmt_var_types[sid];
@@ -267,8 +571,12 @@ class IrLowerer {
         alloc.type = ty;
         alloc.span = s.span;
         emit(std::move(alloc));
+
+        bool owned_arc = is_arc(ty);
         if (s.init_expr != kInvalidExpr) {
-          ValueId init_v = lower_expr(s.init_expr);
+          ValueId init_v = owned_arc ? lower_owned_expr(s.init_expr, ty)
+                                     : lower_expr(s.init_expr);
+          flush_stmt_temps(s.span);
           if (init_v != kInvalidValue) {
             IrInst st;
             st.op = IrOp::Store;
@@ -277,14 +585,114 @@ class IrLowerer {
             st.span = s.span;
             emit(std::move(st));
           }
+        } else if (owned_arc) {
+          ValueId z = emit_const_null(ty, s.span);
+          IrInst st;
+          st.op = IrOp::Store;
+          st.type = ty;
+          st.operands = {slot, z};
+          st.span = s.span;
+          emit(std::move(st));
         }
-        scopes_.back()[s.var_name] = LocalSlot{slot, ty, false};
+
+        LocalSlot ls{slot, ty, false, owned_arc};
+        scopes_.back().locals[s.var_name] = ls;
+        if (owned_arc) scopes_.back().owned_arc_slots.push_back(ls);
         break;
       }
       case StmtKind::If: {
+        if (s.var_name != kInvalidSymbolId) {
+          TypeId opt_ty = sema_.expr_types[s.init_expr];
+          TypeId inner_ty = sema_.stmt_var_types[sid];
+          ValueId opt_v = lower_owned_expr(s.init_expr, opt_ty);
+          flush_stmt_temps(s.span);
+
+          ValueId ok = fn_->new_value(types_.bool_ty());
+          IrInst chk;
+          chk.op = IrOp::IsNotNull;
+          chk.result = ok;
+          chk.type = types_.bool_ty();
+          chk.operands = {opt_v};
+          chk.span = s.span;
+          emit(std::move(chk));
+
+          BlockId then_bb = fn_->new_block("iflet_then");
+          BlockId else_bb =
+              (s.else_body != kInvalidStmt) ? fn_->new_block("iflet_else") : kInvalidBlock;
+          BlockId merge_bb = fn_->new_block("iflet_merge");
+
+          IrInst cbr;
+          cbr.op = IrOp::CondBr;
+          cbr.type = types_.void_ty();
+          cbr.operands = {ok};
+          cbr.target_bb = then_bb;
+          cbr.else_bb = (else_bb != kInvalidBlock) ? else_bb : merge_bb;
+          cbr.span = s.span;
+          emit(std::move(cbr));
+
+          cur_bb_ = then_bb;
+          push_scope();
+          ValueId slot = fn_->new_value(inner_ty);
+          IrInst alloc;
+          alloc.op = IrOp::Alloca;
+          alloc.result = slot;
+          alloc.type = inner_ty;
+          alloc.span = s.span;
+          emit(std::move(alloc));
+
+          ValueId unwrapped = fn_->new_value(inner_ty);
+          IrInst uw;
+          uw.op = IrOp::UnwrapNiche;
+          uw.result = unwrapped;
+          uw.type = inner_ty;
+          uw.operands = {opt_v};
+          uw.span = s.span;
+          emit(std::move(uw));
+
+          IrInst st;
+          st.op = IrOp::Store;
+          st.type = inner_ty;
+          st.operands = {slot, unwrapped};
+          st.span = s.span;
+          emit(std::move(st));
+
+          bool owned = is_arc(inner_ty);
+          LocalSlot ls{slot, inner_ty, false, owned};
+          scopes_.back().locals[s.var_name] = ls;
+          if (owned) scopes_.back().owned_arc_slots.push_back(ls);
+
+          lower_stmt(s.then_body);
+          pop_scope(s.span);
+          if (!cur_terminated()) {
+            IrInst br;
+            br.op = IrOp::Br;
+            br.type = types_.void_ty();
+            br.target_bb = merge_bb;
+            br.span = s.span;
+            emit(std::move(br));
+          }
+
+          if (else_bb != kInvalidBlock) {
+            cur_bb_ = else_bb;
+            lower_stmt(s.else_body);
+            if (!cur_terminated()) {
+              IrInst br;
+              br.op = IrOp::Br;
+              br.type = types_.void_ty();
+              br.target_bb = merge_bb;
+              br.span = s.span;
+              emit(std::move(br));
+            }
+          }
+          cur_bb_ = merge_bb;
+          break;
+        }
+
         ValueId cond_v = lower_expr(s.cond);
+        flush_stmt_temps(s.span);
         BlockId then_bb = fn_->new_block("if_then");
-        BlockId else_bb = (s.else_body != kInvalidStmt) ? fn_->new_block("if_else") : kInvalidBlock;
+        BlockId else_bb =
+            (s.else_body != kInvalidStmt) ? fn_->new_block("if_else") : kInvalidBlock;
         BlockId merge_bb = fn_->new_block("if_merge");
 
         IrInst cbr;
@@ -334,8 +742,84 @@ class IrLowerer {
         enter.span = s.span;
         emit(std::move(enter));
 
+        if (s.var_name != kInvalidSymbolId) {
+          TypeId opt_ty = sema_.expr_types[s.init_expr];
+          TypeId inner_ty = sema_.stmt_var_types[sid];
+
+          cur_bb_ = header_bb;
+          ValueId opt_v = lower_owned_expr(s.init_expr, opt_ty);
+          flush_stmt_temps(s.span);
+          ValueId ok = fn_->new_value(types_.bool_ty());
+          IrInst chk;
+          chk.op = IrOp::IsNotNull;
+          chk.result = ok;
+          chk.type = types_.bool_ty();
+          chk.operands = {opt_v};
+          chk.span = s.span;
+          emit(std::move(chk));
+
+          IrInst cbr;
+          cbr.op = IrOp::CondBr;
+          cbr.type = types_.void_ty();
+          cbr.operands = {ok};
+          cbr.target_bb = body_bb;
+          cbr.else_bb = exit_bb;
+          cbr.span = s.span;
+          emit(std::move(cbr));
+
+          cur_bb_ = body_bb;
+          size_t loop_depth = scopes_.size();
+          push_scope();
+
+          ValueId slot = fn_->new_value(inner_ty);
+          IrInst alloc;
+          alloc.op = IrOp::Alloca;
+          alloc.result = slot;
+          alloc.type = inner_ty;
+          alloc.span = s.span;
+          emit(std::move(alloc));
+
+          ValueId unwrapped = fn_->new_value(inner_ty);
+          IrInst uw;
+          uw.op = IrOp::UnwrapNiche;
+          uw.result = unwrapped;
+          uw.type = inner_ty;
+          uw.operands = {opt_v};
+          uw.span = s.span;
+          emit(std::move(uw));
+
+          IrInst st;
+          st.op = IrOp::Store;
+          st.type = inner_ty;
+          st.operands = {slot, unwrapped};
+          st.span = s.span;
+          emit(std::move(st));
+
+          bool owned = is_arc(inner_ty);
+          LocalSlot ls{slot, inner_ty, false, owned};
+          scopes_.back().locals[s.var_name] = ls;
+          if (owned) scopes_.back().owned_arc_slots.push_back(ls);
+
+          loops_.push_back(LoopTargets{header_bb, exit_bb, loop_depth});
+          lower_stmt(s.then_body);
+          loops_.pop_back();
+          pop_scope(s.span);
+
+          if (!cur_terminated()) {
+            IrInst back;
+            back.op = IrOp::Br;
+            back.type = types_.void_ty();
+            back.target_bb = header_bb;
+            back.span = s.span;
+            emit(std::move(back));
+          }
+          cur_bb_ = exit_bb;
+          break;
+        }
+
         cur_bb_ = header_bb;
         ValueId cond_v = lower_expr(s.cond);
+        flush_stmt_temps(s.span);
         IrInst cbr;
         cbr.op = IrOp::CondBr;
         cbr.type = types_.void_ty();
@@ -345,7 +829,7 @@ class IrLowerer {
         cbr.span = s.span;
         emit(std::move(cbr));
 
-        loops_.push_back(LoopTargets{header_bb, exit_bb});
+        loops_.push_back(LoopTargets{header_bb, exit_bb, scopes_.size()});
         cur_bb_ = body_bb;
         lower_stmt(s.then_body);
         if (!cur_terminated()) {
@@ -362,6 +846,7 @@ class IrLowerer {
       }
       case StmtKind::Break: {
         if (!loops_.empty()) {
+          emit_scope_releases(loops_.back().scope_depth, s.span);
           IrInst br;
           br.op = IrOp::Br;
           br.type = types_.void_ty();
@@ -373,6 +858,7 @@ class IrLowerer {
       }
       case StmtKind::Continue: {
         if (!loops_.empty()) {
+          emit_scope_releases(loops_.back().scope_depth, s.span);
           IrInst br;
           br.op = IrOp::Br;
           br.type = types_.void_ty();
@@ -383,21 +869,83 @@ class IrLowerer {
         break;
       }
       case StmtKind::Return: {
+        ValueId rv = kInvalidValue;
+        if (s.value != kInvalidExpr) {
+          if (is_arc(fn_->return_type)) {
+            // Direct ownership transfer when returning a local owned ARC variable.
+            const Expr &re = mod_.exprs[s.value];
+            if (re.kind == ExprKind::Ident) {
+              const LocalSlot *slot = lookup_local(re.ident);
+              if (slot && slot->is_owned_arc) {
+                ValueId loaded = fn_->new_value(slot->type);
+                IrInst ld;
+                ld.op = IrOp::Load;
+                ld.result = loaded;
+                ld.type = slot->type;
+                ld.operands = {slot->addr};
+                ld.span = s.span;
+                emit(std::move(ld));
+
+                ValueId z = emit_const_null(slot->type, s.span);
+                IrInst st;
+                st.op = IrOp::Store;
+                st.type = slot->type;
+                st.operands = {slot->addr, z};
+                st.span = s.span;
+                emit(std::move(st));
+                rv = coerce_niche(loaded, slot->type, fn_->return_type, s.span);
+              }
+            }
+            if (rv == kInvalidValue) {
+              rv = lower_owned_expr(s.value, fn_->return_type);
+            }
+          } else {
+            rv = lower_expr(s.value);
+          }
+          flush_stmt_temps(s.span);
+        }
+        emit_scope_releases(0, s.span);
         IrInst ret;
         ret.op = IrOp::Ret;
         ret.type = fn_->return_type;
         ret.span = s.span;
-        if (s.value != kInvalidExpr) {
-          ValueId rv = lower_expr(s.value);
-          if (rv != kInvalidValue) ret.operands.push_back(rv);
-        }
+        if (rv != kInvalidValue) ret.operands.push_back(rv);
         emit(std::move(ret));
         break;
       }
       case StmtKind::Assign: {
-        ValueId addr = lower_lvalue_addr(s.target);
         TypeId ty = sema_.expr_types[s.target];
+        if (s.assign_op == AssignOp::Assign && is_arc(ty)) {
+          // Evaluate RHS (+1) BEFORE loading/releasing old LHS so `cur = cur.next`
+          // and `x = x` never free the object prematurely!
+          ValueId new_val = lower_owned_expr(s.value, ty);
+          ValueId addr = lower_lvalue_addr(s.target);
+          flush_stmt_temps(s.span);
+          if (addr == kInvalidValue || new_val == kInvalidValue) break;
+
+          ValueId old_val = fn_->new_value(ty);
+          IrInst ld;
+          ld.op = IrOp::Load;
+          ld.result = old_val;
+          ld.type = ty;
+          ld.operands = {addr};
+          ld.span = s.span;
+          emit(std::move(ld));
+
+          IrInst st;
+          st.op = IrOp::Store;
+          st.type = ty;
+          st.operands = {addr, new_val};
+          st.span = s.span;
+          emit(std::move(st));
+
+          emit_release(old_val, ty, s.span);
+          break;
+        }
+
+        ValueId addr = lower_lvalue_addr(s.target);
         ValueId rhs = lower_expr(s.value);
+        flush_stmt_temps(s.span);
         if (addr == kInvalidValue || rhs == kInvalidValue) break;
         ValueId store_val = rhs;
         if (s.assign_op != AssignOp::Assign) {
@@ -448,6 +996,7 @@ class IrLowerer {
       case StmtKind::Assert:
       case StmtKind::Assume: {
         ValueId cv = lower_expr(s.cond);
+        flush_stmt_temps(s.span);
         IrInst ai;
         ai.op = (s.kind == StmtKind::Assume) ? IrOp::AssumeAxiom : IrOp::AssertCheck;
         ai.type = types_.bool_ty();
@@ -458,11 +1007,185 @@ class IrLowerer {
       }
       case StmtKind::Expr:
         lower_expr(s.value);
+        flush_stmt_temps(s.span);
         break;
       case StmtKind::Defer:
       case StmtKind::Throw:
         break;
     }
+  }
+
+  ValueId lower_call_arg(ExprId ae, TypeId param_ty, OwnershipMod om, SourceSpan sp) {
+    if (om == OwnershipMod::Inout) {
+      ExprId target = ae;
+      if (mod_.exprs[ae].kind == ExprKind::Unary &&
+          mod_.exprs[ae].unary_op == UnaryOp::Inout) {
+        target = mod_.exprs[ae].lhs;
+      }
+      return lower_lvalue_addr(target);
+    }
+    if (is_arc(param_ty)) {
+      if (om == OwnershipMod::Move) {
+        return lower_owned_expr(ae, param_ty);
+      }
+      // Borrowed (+0) or Default immutable (+0) ARC parameter:
+      // Local variable or self -> zero retain, zero release!
+      const Expr &aexpr = mod_.exprs[ae];
+      ExprId inner_id = ae;
+      if (aexpr.kind == ExprKind::Unary && aexpr.unary_op == UnaryOp::Borrow) {
+        inner_id = aexpr.lhs;
+      }
+      const Expr &inner = mod_.exprs[inner_id];
+      if (inner.kind == ExprKind::NilLit) {
+        return emit_const_null(param_ty, sp);
+      }
+      if (inner.kind == ExprKind::Ident || inner.kind == ExprKind::Self) {
+        ValueId v = lower_expr(inner_id);
+        return coerce_niche(v, sema_.expr_types[inner_id], param_ty, sp);
+      }
+      // Rvalue or class field expression: keep +1 alive until statement end.
+      ValueId owned = lower_owned_expr(inner_id, param_ty);
+      stmt_temps_.push_back({owned, param_ty});
+      return owned;
+    }
+    ValueId v = lower_expr(ae);
+    return coerce_niche(v, sema_.expr_types[ae], param_ty, sp);
+  }
+
+  ValueId lower_call_raw(const Expr &e, ExprId eid) {
+    auto cit = sema_.calls.find(eid);
+    if (cit == sema_.calls.end()) return kInvalidValue;
+    const ResolvedCall &rc = cit->second;
+    TypeId ty = sema_.expr_types[eid];
+
+    if (rc.kind == CallTargetKind::PrimitiveCast) {
+      ValueId src = lower_expr(rc.ordered_args[0]);
+      ValueId r = fn_->new_value(ty);
+      IrInst ci;
+      ci.op = IrOp::Cast;
+      ci.result = r;
+      ci.type = ty;
+      ci.operands = {src};
+      ci.span = e.span;
+      emit(std::move(ci));
+      return r;
+    }
+    if (rc.kind == CallTargetKind::BuiltinCStr) {
+      ValueId v = lower_expr(rc.ordered_args[0]);
+      ValueId r = fn_->new_value(types_.raw_ptr_ty());
+      IrInst sp;
+      sp.op = IrOp::StringPtr;
+      sp.result = r;
+      sp.type = types_.raw_ptr_ty();
+      sp.operands = {v};
+      sp.span = e.span;
+      emit(std::move(sp));
+      return r;
+    }
+    if (rc.kind == CallTargetKind::BuiltinPrintInt ||
+        rc.kind == CallTargetKind::BuiltinPrintFloat ||
+        rc.kind == CallTargetKind::BuiltinPrintStr) {
+      ValueId v = lower_expr(rc.ordered_args[0]);
+      IrInst pi;
+      pi.op = (rc.kind == CallTargetKind::BuiltinPrintInt)     ? IrOp::PrintInt
+              : (rc.kind == CallTargetKind::BuiltinPrintFloat) ? IrOp::PrintFloat
+                                                               : IrOp::PrintStr;
+      pi.type = types_.void_ty();
+      pi.operands = {v};
+      pi.span = e.span;
+      emit(std::move(pi));
+      return kInvalidValue;
+    }
+    if (rc.kind == CallTargetKind::StructCtor) {
+      std::vector<ValueId> vals;
+      for (ExprId a : rc.ordered_args) vals.push_back(lower_expr(a));
+      ValueId r = fn_->new_value(ty);
+      IrInst si;
+      si.op = IrOp::StructInit;
+      si.result = r;
+      si.type = ty;
+      si.operands = std::move(vals);
+      si.span = e.span;
+      emit(std::move(si));
+      return r;
+    }
+    if (rc.kind == CallTargetKind::ClassCtor) {
+      ValueId obj = fn_->new_value(ty);
+      IrInst ao;
+      ao.op = IrOp::AllocObject;
+      ao.result = obj;
+      ao.type = ty;
+      ao.span = e.span;
+      emit(std::move(ao));
+
+      if (rc.func_decl != kInvalidDecl) {
+        const FuncSig &isig = sema_.func_sigs.at(rc.func_decl);
+        std::vector<ValueId> args;
+        args.reserve(rc.ordered_args.size() + 1);
+        args.push_back(obj);
+        for (size_t i = 0; i < rc.ordered_args.size(); ++i) {
+          args.push_back(lower_call_arg(rc.ordered_args[i], isig.param_types[i],
+                                        isig.param_ownership[i], e.span));
+        }
+        IrInst call;
+        call.op = IrOp::CallDirect;
+        call.type = types_.void_ty();
+        call.callee_name = isig.link_name;
+        call.operands = std::move(args);
+        call.span = e.span;
+        emit(std::move(call));
+      } else {
+        const TypeInfo &ti = types_.info(ty);
+        for (uint32_t i = 0; i < ti.fields.size() && i < rc.ordered_args.size(); ++i) {
+          TypeId fty = ti.fields[i].type;
+          ValueId fv = is_arc(fty) ? lower_owned_expr(rc.ordered_args[i], fty)
+                                   : lower_expr(rc.ordered_args[i]);
+          ValueId fp = fn_->new_value(fty);
+          IrInst gep;
+          gep.op = IrOp::ClassFieldPtr;
+          gep.result = fp;
+          gep.type = fty;
+          gep.aux_index = i;
+          gep.operands = {obj};
+          gep.span = e.span;
+          emit(std::move(gep));
+
+          IrInst st;
+          st.op = IrOp::Store;
+          st.type = fty;
+          st.operands = {fp, fv};
+          st.span = e.span;
+          emit(std::move(st));
+        }
+      }
+      return obj;
+    }
+    if (rc.kind == CallTargetKind::Function || rc.kind == CallTargetKind::Method) {
+      const FuncSig &sig = sema_.func_sigs.at(rc.func_decl);
+      std::vector<ValueId> args;
+      if (rc.kind == CallTargetKind::Method) {
+        args.push_back(lower_call_arg(rc.receiver, sig.owner_type,
+                                      OwnershipMod::Borrow, e.span));
+      }
+      for (size_t i = 0; i < rc.ordered_args.size(); ++i) {
+        args.push_back(lower_call_arg(rc.ordered_args[i], sig.param_types[i],
+                                      sig.param_ownership[i], e.span));
+      }
+      ValueId r = (sig.return_type == types_.void_ty())
+                      ? kInvalidValue
+                      : fn_->new_value(sig.return_type);
+      IrInst call;
+      call.op = has_flag(sig.flags, DeclFlags::Extern) ? IrOp::CallExtern
+                                                       : IrOp::CallDirect;
+      call.result = r;
+      call.type = sig.return_type;
+      call.callee_name = sig.link_name;
+      call.operands = std::move(args);
+      call.span = e.span;
+      emit(std::move(call));
+      return r;
+    }
+    return kInvalidValue;
   }
 
   ValueId lower_expr(ExprId eid) {
@@ -504,6 +1227,8 @@ class IrLowerer {
         emit(std::move(i));
         return r;
       }
+      case ExprKind::NilLit:
+        return emit_const_null(ty, e.span);
       case ExprKind::StringLit: {
         ValueId r = fn_->new_value(ty);
         IrInst i;
@@ -528,6 +1253,18 @@ class IrLowerer {
         emit(std::move(ld));
         return r;
       }
+      case ExprKind::Self: {
+        if (self_slot_.addr == kInvalidValue) return kInvalidValue;
+        ValueId r = fn_->new_value(self_slot_.type);
+        IrInst ld;
+        ld.op = IrOp::Load;
+        ld.result = r;
+        ld.type = self_slot_.type;
+        ld.operands = {self_slot_.addr};
+        ld.span = e.span;
+        emit(std::move(ld));
+        return r;
+      }
       case ExprKind::Unary: {
         if (e.unary_op == UnaryOp::Move) {
           ValueId v = lower_expr(e.lhs);
@@ -544,7 +1281,6 @@ class IrLowerer {
         if (e.unary_op == UnaryOp::Borrow || e.unary_op == UnaryOp::Inout) {
           return lower_expr(e.lhs);
         }
-        // Negated integer literal directly as signed two's complement constant
         if (e.unary_op == UnaryOp::Neg && mod_.exprs[e.lhs].kind == ExprKind::IntLit &&
             types_.is_signed_int(ty)) {
           ValueId r = fn_->new_value(ty);
@@ -572,7 +1308,6 @@ class IrLowerer {
       }
       case ExprKind::Binary: {
         if (e.binary_op == BinaryOp::LogAnd || e.binary_op == BinaryOp::LogOr) {
-          // Short-circuit boolean evaluation using stack slot
           ValueId slot = fn_->new_value(types_.bool_ty());
           IrInst alloc;
           alloc.op = IrOp::Alloca;
@@ -629,8 +1364,12 @@ class IrLowerer {
 
         ValueId lv = lower_expr(e.lhs);
         ValueId rv = lower_expr(e.rhs);
-        TypeId op_ty = sema_.expr_types[e.lhs];
-        bool is_flt = types_.is_float(op_ty);
+        TypeId lty = sema_.expr_types[e.lhs];
+        TypeId rty = sema_.expr_types[e.rhs];
+        rv = coerce_niche(rv, rty, lty, e.span);
+        lv = coerce_niche(lv, lty, rty, e.span);
+
+        bool is_flt = types_.is_float(lty);
         IrOp op = IrOp::AddChecked;
         switch (e.binary_op) {
           case BinaryOp::Add: op = is_flt ? IrOp::FAdd : IrOp::AddChecked; break;
@@ -679,7 +1418,29 @@ class IrLowerer {
         }
         auto fit = sema_.member_field_idx.find(eid);
         if (fit == sema_.member_field_idx.end()) return kInvalidValue;
+        TypeId base_ty = sema_.expr_types[e.lhs];
         ValueId base = lower_expr(e.lhs);
+        if (types_.info(base_ty).kind == TypeKind::Class) {
+          ValueId fp = fn_->new_value(ty);
+          IrInst gep;
+          gep.op = IrOp::ClassFieldPtr;
+          gep.result = fp;
+          gep.type = ty;
+          gep.aux_index = fit->second;
+          gep.operands = {base};
+          gep.span = e.span;
+          emit(std::move(gep));
+
+          ValueId r = fn_->new_value(ty);
+          IrInst ld;
+          ld.op = IrOp::Load;
+          ld.result = r;
+          ld.type = ty;
+          ld.operands = {fp};
+          ld.span = e.span;
+          emit(std::move(ld));
+          return r;
+        }
         ValueId r = fn_->new_value(ty);
         IrInst ex;
         ex.op = IrOp::StructExtract;
@@ -704,91 +1465,12 @@ class IrLowerer {
         return r;
       }
       case ExprKind::Call: {
-        auto cit = sema_.calls.find(eid);
-        if (cit == sema_.calls.end()) return kInvalidValue;
-        const ResolvedCall &rc = cit->second;
-        if (rc.kind == CallTargetKind::PrimitiveCast) {
-          ValueId src = lower_expr(rc.ordered_args[0]);
-          ValueId r = fn_->new_value(ty);
-          IrInst ci;
-          ci.op = IrOp::Cast;
-          ci.result = r;
-          ci.type = ty;
-          ci.operands = {src};
-          ci.span = e.span;
-          emit(std::move(ci));
-          return r;
+        ValueId r = lower_call_raw(e, eid);
+        if (r != kInvalidValue && is_arc(ty)) {
+          // Rvalue ARC result in non-owning context must be released at stmt end.
+          stmt_temps_.push_back({r, ty});
         }
-        if (rc.kind == CallTargetKind::BuiltinCStr) {
-          ValueId v = lower_expr(rc.ordered_args[0]);
-          ValueId r = fn_->new_value(types_.raw_ptr_ty());
-          IrInst sp;
-          sp.op = IrOp::StringPtr;
-          sp.result = r;
-          sp.type = types_.raw_ptr_ty();
-          sp.operands = {v};
-          sp.span = e.span;
-          emit(std::move(sp));
-          return r;
-        }
-        if (rc.kind == CallTargetKind::BuiltinPrintInt ||
-            rc.kind == CallTargetKind::BuiltinPrintFloat ||
-            rc.kind == CallTargetKind::BuiltinPrintStr) {
-          ValueId v = lower_expr(rc.ordered_args[0]);
-          IrInst pi;
-          pi.op = (rc.kind == CallTargetKind::BuiltinPrintInt)     ? IrOp::PrintInt
-                  : (rc.kind == CallTargetKind::BuiltinPrintFloat) ? IrOp::PrintFloat
-                                                                   : IrOp::PrintStr;
-          pi.type = types_.void_ty();
-          pi.operands = {v};
-          pi.span = e.span;
-          emit(std::move(pi));
-          return kInvalidValue;
-        }
-        if (rc.kind == CallTargetKind::StructCtor) {
-          std::vector<ValueId> vals;
-          for (ExprId a : rc.ordered_args) vals.push_back(lower_expr(a));
-          ValueId r = fn_->new_value(ty);
-          IrInst si;
-          si.op = IrOp::StructInit;
-          si.result = r;
-          si.type = ty;
-          si.operands = std::move(vals);
-          si.span = e.span;
-          emit(std::move(si));
-          return r;
-        }
-        if (rc.kind == CallTargetKind::Function) {
-          const FuncSig &sig = sema_.func_sigs.at(rc.func_decl);
-          std::vector<ValueId> args;
-          for (size_t i = 0; i < rc.ordered_args.size(); ++i) {
-            ExprId ae = rc.ordered_args[i];
-            if (sig.param_ownership[i] == OwnershipMod::Inout) {
-              ExprId target = ae;
-              if (mod_.exprs[ae].kind == ExprKind::Unary &&
-                  mod_.exprs[ae].unary_op == UnaryOp::Inout) {
-                target = mod_.exprs[ae].lhs;
-              }
-              args.push_back(lower_lvalue_addr(target));
-            } else {
-              args.push_back(lower_expr(ae));
-            }
-          }
-          ValueId r = (sig.return_type == types_.void_ty())
-                          ? kInvalidValue
-                          : fn_->new_value(sig.return_type);
-          IrInst call;
-          call.op = has_flag(sig.flags, DeclFlags::Extern) ? IrOp::CallExtern
-                                                           : IrOp::CallDirect;
-          call.result = r;
-          call.type = sig.return_type;
-          call.callee_name = sig.link_name;
-          call.operands = std::move(args);
-          call.span = e.span;
-          emit(std::move(call));
-          return r;
-        }
-        return kInvalidValue;
+        return r;
       }
       default:
         return kInvalidValue;
@@ -801,8 +1483,10 @@ class IrLowerer {
   const TypeRegistry &types_;
   IrFunction *fn_ = nullptr;
   BlockId cur_bb_ = 0;
-  std::vector<std::unordered_map<SymbolId, LocalSlot>> scopes_;
+  LocalSlot self_slot_;
+  std::vector<ScopeFrame> scopes_;
   std::vector<LoopTargets> loops_;
+  std::vector<std::pair<ValueId, TypeId>> stmt_temps_;
 };
 
 }  // namespace
@@ -858,6 +1542,23 @@ bool verify_ir(const IrModule &ir, const TypeRegistry &types,
           if (opv >= fn.value_types.size()) {
             fail(inst.span, "IR operand references invalid ValueId in '" + fn.name + "'");
           }
+        }
+        if (inst.op == IrOp::AllocObject &&
+            types.info(inst.type).kind != TypeKind::Class) {
+          fail(inst.span, "alloc_object requires a Class type");
+        }
+        if (inst.op == IrOp::ClassFieldPtr) {
+          if (inst.operands.size() != 1 ||
+              (inst.operands[0] < fn.value_types.size() &&
+               types.info(fn.value_types[inst.operands[0]]).kind != TypeKind::Class)) {
+            fail(inst.span, "class_field_ptr requires a Class object operand");
+          }
+        }
+        if ((inst.op == IrOp::Retain || inst.op == IrOp::Release) &&
+            (inst.operands.size() != 1 ||
+             (inst.operands[0] < fn.value_types.size() &&
+              !types.is_awl_refcounted(fn.value_types[inst.operands[0]])))) {
+          fail(inst.span, "retain/release requires a refcounted Class or Class? operand");
         }
         if (inst.op == IrOp::Br && inst.target_bb >= fn.blocks.size()) {
           fail(inst.span, "br targets invalid basic block in '" + fn.name + "'");
@@ -923,7 +1624,8 @@ void print_ir(const IrModule &ir, const TypeRegistry &types, std::ostream &os) {
         for (size_t k = 0; k < i.operands.size(); ++k) {
           os << (k == 0 ? " " : ", ") << "%" << i.operands[k];
         }
-        if (i.op == IrOp::StructExtract || i.op == IrOp::FieldPtr) {
+        if (i.op == IrOp::StructExtract || i.op == IrOp::FieldPtr ||
+            i.op == IrOp::ClassFieldPtr) {
           os << " field#" << i.aux_index;
         }
         if (i.op == IrOp::Br) os << " bb" << i.target_bb;
