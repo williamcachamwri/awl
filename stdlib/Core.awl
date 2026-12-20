@@ -1,0 +1,41 @@
+// Awl Standard Library - Core utilities (formally verified safe primitives).
+
+enum StdError {
+  case invalidArgument
+  case outOfBounds
+  case ioFailure
+}
+
+verified func min_i64(a: Int64, b: Int64) -> Int64
+  ensures result <= a
+  ensures result <= b
+{
+  if a <= b {
+    return a
+  }
+  return b
+}
+
+verified func max_i64(a: Int64, b: Int64) -> Int64
+  ensures result >= a
+  ensures result >= b
+{
+  if a >= b {
+    return a
+  }
+  return b
+}
+
+verified func clamp_i64(value: Int64, lo: Int64, hi: Int64) -> Int64
+  requires lo <= hi
+  ensures result >= lo
+  ensures result <= hi
+{
+  if value < lo {
+    return lo
+  }
+  if value > hi {
+    return hi
+  }
+  return value
+}

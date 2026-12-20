@@ -1,0 +1,89 @@
+// Awl Standard Library - UTF-8 text helpers and ARC-managed StringBuilder.
+
+extern func awl_cstr_byte_len(s: RawPointer) -> Int64
+extern func awl_utf8_cstr_is_valid(s: RawPointer) -> Int32
+extern func awl_utf8_cstr_scalar_count(s: RawPointer) -> Int64
+extern func awl_utf8_cstr_equals(a: RawPointer, b: RawPointer) -> Int32
+
+extern func awl_bytebuf_create(initial_cap: Int64) -> RawPointer
+extern func awl_bytebuf_append_cstr(buf: RawPointer, s: RawPointer)
+extern func awl_bytebuf_len(buf: RawPointer) -> Int64
+extern func awl_bytebuf_cstr(buf: RawPointer) -> RawPointer
+extern func awl_bytebuf_clear(buf: RawPointer)
+extern func awl_bytebuf_destroy(buf: RawPointer)
+
+func text_byte_len(s: String) -> Int64 {
+  var n: Int64 = 0
+  unsafe {
+    n = awl_cstr_byte_len(s: cstr(s))
+  }
+  return n
+}
+
+func text_is_valid_utf8(s: String) -> Bool {
+  var ok: Int32 = 0
+  unsafe {
+    ok = awl_utf8_cstr_is_valid(s: cstr(s))
+  }
+  return ok != 0
+}
+
+func text_scalar_count(s: String) -> Int64 {
+  var n: Int64 = -1
+  unsafe {
+    n = awl_utf8_cstr_scalar_count(s: cstr(s))
+  }
+  return n
+}
+
+func text_equals(a: String, b: String) -> Bool {
+  var eq: Int32 = 0
+  unsafe {
+    eq = awl_utf8_cstr_equals(a: cstr(a), b: cstr(b))
+  }
+  return eq != 0
+}
+
+class StringBuilder {
+  var handle: RawPointer
+
+  init(capacity: Int64) {
+    unsafe {
+      self.handle = awl_bytebuf_create(initial_cap: capacity)
+    }
+  }
+
+  deinit {
+    unsafe {
+      awl_bytebuf_destroy(buf: self.handle)
+    }
+  }
+
+  func append(text: String) {
+    unsafe {
+      awl_bytebuf_append_cstr(buf: self.handle, s: cstr(text))
+    }
+  }
+
+  func byteLength() -> Int64 {
+    var n: Int64 = 0
+    unsafe {
+      n = awl_bytebuf_len(buf: self.handle)
+    }
+    return n
+  }
+
+  func equalsText(other: String) -> Bool {
+    var eq: Int32 = 0
+    unsafe {
+      eq = awl_utf8_cstr_equals(a: awl_bytebuf_cstr(buf: self.handle), b: cstr(other))
+    }
+    return eq != 0
+  }
+
+  func clear() {
+    unsafe {
+      awl_bytebuf_clear(buf: self.handle)
+    }
+  }
+}

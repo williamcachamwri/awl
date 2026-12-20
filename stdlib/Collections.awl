@@ -1,0 +1,132 @@
+// Awl Standard Library - Bounds-checked ARC-managed Collections.
+
+extern func awl_array_create(initial_cap: Int64) -> RawPointer
+extern func awl_array_count(a: RawPointer) -> Int64
+extern func awl_array_capacity(a: RawPointer) -> Int64
+extern func awl_array_reserve(a: RawPointer, min_cap: Int64)
+extern func awl_array_push_i64(a: RawPointer, value: Int64)
+extern func awl_array_get_i64(a: RawPointer, index: Int64) -> Int64
+extern func awl_array_set_i64(a: RawPointer, index: Int64, value: Int64)
+extern func awl_array_pop_i64(a: RawPointer) -> Int64
+extern func awl_array_clear(a: RawPointer)
+extern func awl_array_destroy(a: RawPointer)
+
+extern func awl_intmap_create(initial_cap: Int64) -> RawPointer
+extern func awl_intmap_set(m: RawPointer, key: Int64, value: Int64)
+extern func awl_intmap_get_or(m: RawPointer, key: Int64, fallback: Int64) -> Int64
+extern func awl_intmap_contains(m: RawPointer, key: Int64) -> Int32
+extern func awl_intmap_remove(m: RawPointer, key: Int64) -> Int32
+extern func awl_intmap_count(m: RawPointer) -> Int64
+extern func awl_intmap_destroy(m: RawPointer)
+
+class IntList {
+  var handle: RawPointer
+
+  init(capacity: Int64) {
+    unsafe {
+      self.handle = awl_array_create(initial_cap: capacity)
+    }
+  }
+
+  deinit {
+    unsafe {
+      awl_array_destroy(a: self.handle)
+    }
+  }
+
+  func count() -> Int64 {
+    var n: Int64 = 0
+    unsafe {
+      n = awl_array_count(a: self.handle)
+    }
+    return n
+  }
+
+  func push(value: Int64) {
+    unsafe {
+      awl_array_push_i64(a: self.handle, value: value)
+    }
+  }
+
+  func get(at index: Int64) -> Int64 {
+    var v: Int64 = 0
+    unsafe {
+      v = awl_array_get_i64(a: self.handle, index: index)
+    }
+    return v
+  }
+
+  func set(at index: Int64, value: Int64) {
+    unsafe {
+      awl_array_set_i64(a: self.handle, index: index, value: value)
+    }
+  }
+
+  func pop() -> Int64 {
+    var v: Int64 = 0
+    unsafe {
+      v = awl_array_pop_i64(a: self.handle)
+    }
+    return v
+  }
+
+  func clear() {
+    unsafe {
+      awl_array_clear(a: self.handle)
+    }
+  }
+}
+
+class IntDict {
+  var handle: RawPointer
+
+  init(capacity: Int64) {
+    unsafe {
+      self.handle = awl_intmap_create(initial_cap: capacity)
+    }
+  }
+
+  deinit {
+    unsafe {
+      awl_intmap_destroy(m: self.handle)
+    }
+  }
+
+  func set(key: Int64, value: Int64) {
+    unsafe {
+      awl_intmap_set(m: self.handle, key: key, value: value)
+    }
+  }
+
+  func getOr(key: Int64, fallback: Int64) -> Int64 {
+    var v: Int64 = fallback
+    unsafe {
+      v = awl_intmap_get_or(m: self.handle, key: key, fallback: fallback)
+    }
+    return v
+  }
+
+  func contains(key: Int64) -> Bool {
+    var ok: Int32 = 0
+    unsafe {
+      ok = awl_intmap_contains(m: self.handle, key: key)
+    }
+    return ok != 0
+  }
+
+  func remove(key: Int64) -> Bool {
+    var ok: Int32 = 0
+    unsafe {
+      ok = awl_intmap_remove(m: self.handle, key: key)
+    }
+    return ok != 0
+  }
+
+  func count() -> Int64 {
+    var n: Int64 = 0
+    unsafe {
+      n = awl_intmap_count(m: self.handle)
+    }
+    return n
+  }
+}

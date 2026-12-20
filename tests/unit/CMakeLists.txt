@@ -46,6 +46,12 @@ target_link_libraries(awl_concurrency_test
 )
 add_test(NAME awl_concurrency_test COMMAND awl_concurrency_test)
 
+add_executable(awl_stdlib_test stdlib_test.cpp)
+target_link_libraries(awl_stdlib_test
+  PRIVATE awl_runtime awl_compiler_flags
+)
+add_test(NAME awl_stdlib_test COMMAND awl_stdlib_test)
+
 add_executable(awl_verification_test verification_test.cpp)
 target_link_libraries(awl_verification_test
   PRIVATE awl_verification awl_parser awl_compiler_flags

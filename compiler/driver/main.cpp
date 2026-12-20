@@ -221,6 +221,10 @@ void emit_func_header_stub(const awl::ModuleAst &m, const awl::SourceManager &sm
   if (awl::has_flag(d.flags, awl::DeclFlags::Deinit)) {
     return;  // Deinit is invoked solely via runtime descriptor in the defining TU.
   }
+  if (awl::has_flag(d.flags, awl::DeclFlags::Extern) &&
+      !awl::has_flag(d.flags, awl::DeclFlags::Public)) {
+    return;  // File-local extern FFI declarations stay local to their TU.
+  }
   if (!d.export_name.empty()) {
     os << "@export(\"" << d.export_name << "\") ";
   } else if (awl::has_flag(d.flags, awl::DeclFlags::ExportC)) {
@@ -284,6 +288,7 @@ std::string emit_interface_source(const awl::ModuleAst &m,
         continue;
       }
       if (d.kind == awl::DeclKind::Class) os << "@imported ";
+      if (awl::has_flag(d.flags, awl::DeclFlags::MainActor)) os << "@MainActor ";
       if (awl::has_flag(d.flags, awl::DeclFlags::ObjC)) os << "@objc ";
       if (awl::has_flag(d.flags, awl::DeclFlags::Noncopyable)) os << "noncopyable ";
       if (awl::has_flag(d.flags, awl::DeclFlags::Final)) os << "final ";

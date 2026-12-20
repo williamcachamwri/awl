@@ -1,0 +1,63 @@
+extern func awl_debug_live_objects() -> UInt64
+
+func exercise_stdlib() -> Int64 {
+  let clamped = clamp_i64(value: 250, lo: 0, hi: 100)
+  let m = min_i64(a: clamped, b: 80) + max_i64(a: -5, b: 20)
+  if m != 100 {
+    return -1
+  }
+
+  let list = IntList(capacity: 4)
+  for i in 0..<20 {
+    list.push(value: i * 2)
+  }
+  if list.count() != 20 {
+    return -2
+  }
+  list.set(at: 5, value: 99)
+  if list.get(at: 5) != 99 {
+    return -3
+  }
+  let top = list.pop()
+  if top != 38 || list.count() != 19 {
+    return -4
+  }
+
+  let dict = IntDict(capacity: 8)
+  dict.set(key: 7, value: 700)
+  dict.set(key: 9, value: 900)
+  if !dict.contains(key: 7) || dict.getOr(key: 7, fallback: -1) != 700 {
+    return -5
+  }
+  let _ = dict.remove(key: 7)
+  if dict.contains(key: 7) || dict.count() != 1 {
+    return -6
+  }
+
+  let sb = StringBuilder(capacity: 8)
+  sb.append(text: "Awl")
+  sb.append(text: " Stdlib")
+  if sb.byteLength() != 10 || !sb.equalsText(other: "Awl Stdlib") {
+    return -7
+  }
+  if !text_is_valid_utf8(s: "Awl") || text_scalar_count(s: "Awl") != 3 {
+    return -8
+  }
+
+  return m + dict.getOr(key: 9, fallback: 0)
+}
+
+func main() -> Int32 {
+  let ans = exercise_stdlib()
+  if ans != 1000 {
+    return 1
+  }
+  var live: UInt64 = 1
+  unsafe {
+    live = awl_debug_live_objects()
+  }
+  if live != 0 {
+    return 2
+  }
+  return 0
+}
