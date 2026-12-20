@@ -66,6 +66,7 @@ enum class TypeRefKind : uint8_t {
   Named = 0,
   Optional,
   Array,
+  Tuple,
   Function,
 };
 
@@ -113,6 +114,7 @@ enum class ExprKind : uint8_t {
   OptionalMember,
   Index,
   ArrayLit,
+  TupleLit,
   Cast,
   Ternary,
 };
@@ -185,6 +187,7 @@ struct Stmt {
   bool is_mutable = false;  // var vs let
   bool is_weak = false;
   SymbolId var_name = kInvalidSymbolId;
+  std::vector<SymbolId> var_names;  // tuple destructuring: let (a, b) = expr
   TypeRefId var_type = kInvalidTypeRef;
   ExprId init_expr = kInvalidExpr;
 
@@ -230,6 +233,7 @@ enum class DeclKind : uint8_t {
   Class,
   Enum,
   Protocol,
+  Extension,
   Field,
   TypeAlias,
 };

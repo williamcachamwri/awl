@@ -88,6 +88,39 @@ TypeId TypeRegistry::intern_array(TypeId elem) {
   return id;
 }
 
+TypeId TypeRegistry::intern_tuple(const std::vector<TypeId> &elems) {
+  std::string key;
+  for (size_t i = 0; i < elems.size(); ++i) {
+    if (i) key += ",";
+    key += std::to_string(elems[i]);
+  }
+  auto it = tuple_cache_.find(key);
+  if (it != tuple_cache_.end()) return it->second;
+
+  TypeInfo ti;
+  ti.kind = TypeKind::Tuple;
+  uint32_t offset = 0;
+  uint32_t max_align = 1;
+  bool any_nc = false;
+  for (size_t i = 0; i < elems.size(); ++i) {
+    const TypeInfo &ei = types_[elems[i]];
+    uint32_t ea = std::max<uint32_t>(1, ei.align);
+    offset = (offset + ea - 1u) / ea * ea;
+    ti.fields.push_back(FieldLayout{interner_.intern(std::to_string(i)),
+                                    elems[i], offset, true, false, kInvalidExpr, false});
+    offset += ei.size;
+    max_align = std::max(max_align, ea);
+    if (ei.is_noncopyable) any_nc = true;
+  }
+  ti.align = max_align;
+  ti.size = (offset + max_align - 1u) / max_align * max_align;
+  ti.is_noncopyable = any_nc;
+  TypeId id = static_cast<TypeId>(types_.size());
+  types_.push_back(std::move(ti));
+  tuple_cache_[key] = id;
+  return id;
+}
+
 TypeId TypeRegistry::register_nominal(TypeInfo info) {
   TypeId id = static_cast<TypeId>(types_.size());
   types_.push_back(std::move(info));
@@ -206,6 +239,15 @@ std::string TypeRegistry::format_type(TypeId id) const {
   }
   if (ti.kind == TypeKind::Array) {
     return "[" + format_type(ti.inner) + "]";
+  }
+  if (ti.kind == TypeKind::Tuple) {
+    std::string out = "(";
+    for (size_t i = 0; i < ti.fields.size(); ++i) {
+      if (i) out += ", ";
+      out += format_type(ti.fields[i].type);
+    }
+    out += ")";
+    return out;
   }
   if (ti.name != kInvalidSymbolId) {
     return std::string(interner_.str(ti.name));

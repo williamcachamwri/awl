@@ -90,6 +90,14 @@ void print_type(const ModuleAst &m, const StringInterner &in, TypeRefId id,
       print_type(m, in, t.inner, os);
       os << "]";
       break;
+    case TypeRefKind::Tuple:
+      os << "(";
+      for (size_t i = 0; i < t.args.size(); ++i) {
+        if (i) os << ", ";
+        print_type(m, in, t.args[i], os);
+      }
+      os << ")";
+      break;
     case TypeRefKind::Function:
       os << "(";
       for (size_t i = 0; i < t.args.size(); ++i) {
@@ -173,6 +181,14 @@ void print_expr(const ModuleAst &m, const StringInterner &in, ExprId id,
         print_expr(m, in, e.elements[i], os);
       }
       os << "]";
+      break;
+    case ExprKind::TupleLit:
+      os << "(";
+      for (size_t i = 0; i < e.elements.size(); ++i) {
+        if (i) os << ", ";
+        print_expr(m, in, e.elements[i], os);
+      }
+      os << ")";
       break;
     case ExprKind::Cast:
       os << "(";
@@ -408,10 +424,12 @@ void print_decl(const ModuleAst &m, const StringInterner &in, DeclId id,
     case DeclKind::Struct:
     case DeclKind::Class:
     case DeclKind::Protocol:
+    case DeclKind::Extension:
       if (has_flag(d.flags, DeclFlags::ObjC)) os << "@objc ";
       if (has_flag(d.flags, DeclFlags::Noncopyable)) os << "noncopyable ";
       os << (d.kind == DeclKind::Struct ? "Struct "
-             : d.kind == DeclKind::Class ? "Class " : "Protocol ")
+             : d.kind == DeclKind::Class ? "Class "
+             : d.kind == DeclKind::Protocol ? "Protocol " : "Extension ")
          << in.str(d.name) << "\n";
       for (DeclId mem : d.members) print_decl(m, in, mem, depth + 1, os);
       break;

@@ -230,6 +230,7 @@ class FuncOwnershipChecker {
         check_expr(e.rhs, state, false);
         break;
       case ExprKind::ArrayLit:
+      case ExprKind::TupleLit:
       case ExprKind::StringInterp:
         for (ExprId el : e.elements) check_expr(el, state, false);
         break;
@@ -266,6 +267,18 @@ class FuncOwnershipChecker {
         break;
       }
       case StmtKind::VarDecl: {
+        if (!s.var_names.empty()) {
+          if (s.init_expr != kInvalidExpr) check_expr(s.init_expr, state, true);
+          auto tit = sema_.stmt_tuple_types.find(sid);
+          for (size_t i = 0; i < s.var_names.size(); ++i) {
+            TypeId et = (tit != sema_.stmt_tuple_types.end() && i < tit->second.size())
+                            ? tit->second[i]
+                            : types_.error_ty();
+            state[s.var_names[i]] =
+                LocalInfo{et, types_.is_noncopyable(et), BindingState::Init, SourceSpan{}};
+          }
+          break;
+        }
         TypeId ty = sema_.stmt_var_types[sid];
         bool nc = types_.is_noncopyable(ty);
         BindingState init_state = BindingState::Uninit;
@@ -541,7 +554,8 @@ bool check_ownership(const ModuleAst &mod, const SemaResult &sema,
         checker.check_func(d, it->second);
       }
     } else if ((d.kind == DeclKind::Struct && d.generic_params.empty()) ||
-               d.kind == DeclKind::Class || d.kind == DeclKind::Enum) {
+               d.kind == DeclKind::Class || d.kind == DeclKind::Enum ||
+               d.kind == DeclKind::Extension) {
       for (DeclId mem_id : d.members) {
         const Decl &mem = mod.decls[mem_id];
         if (mem.kind == DeclKind::Func && mem.body != kInvalidStmt) {

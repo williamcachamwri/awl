@@ -74,6 +74,7 @@ void Parser::synchronize_decl() {
       case TokenKind::KwClass:
       case TokenKind::KwEnum:
       case TokenKind::KwProtocol:
+      case TokenKind::KwExtension:
       case TokenKind::KwImport:
       case TokenKind::KwLet:
       case TokenKind::KwVar:
@@ -212,6 +213,9 @@ DeclId Parser::parse_top_level_decl() {
       break;
     case TokenKind::KwProtocol:
       id = parse_aggregate_decl(DeclKind::Protocol, flags, std::move(attrs), start);
+      break;
+    case TokenKind::KwExtension:
+      id = parse_aggregate_decl(DeclKind::Extension, flags, std::move(attrs), start);
       break;
     case TokenKind::KwEnum:
       id = parse_enum_decl(flags, std::move(attrs), start);
@@ -527,6 +531,13 @@ TypeRefId Parser::parse_type() {
       base = mod_.add_type(std::move(fn));
     } else if (params.size() == 1) {
       base = params[0];
+    } else if (params.size() >= 2) {
+      TypeRef tup;
+      tup.kind = TypeRefKind::Tuple;
+      tup.span = start;
+      tup.args = std::move(params);
+      tup.span.end = peek().offset;
+      base = mod_.add_type(std::move(tup));
     } else {
       TypeRef unit;
       unit.kind = TypeRefKind::Named;
@@ -600,11 +611,24 @@ StmtId Parser::parse_var_stmt(bool is_weak) {
   if (match(TokenKind::KwVar)) s.is_mutable = true;
   else expect(TokenKind::KwLet, "'let' or 'var'");
 
-  if (!check(TokenKind::Identifier)) {
-    diags_.error("P0014", peek().span(file_id_), "expected variable identifier");
-    return kInvalidStmt;
+  if (match(TokenKind::LParen)) {
+    if (!check(TokenKind::RParen)) {
+      do {
+        if (!check(TokenKind::Identifier)) {
+          diags_.error("P0014", peek().span(file_id_), "expected identifier in tuple binding");
+          return kInvalidStmt;
+        }
+        s.var_names.push_back(advance().symbol);
+      } while (match(TokenKind::Comma));
+    }
+    expect(TokenKind::RParen, "')'");
+  } else {
+    if (!check(TokenKind::Identifier)) {
+      diags_.error("P0014", peek().span(file_id_), "expected variable identifier");
+      return kInvalidStmt;
+    }
+    s.var_name = advance().symbol;
   }
-  s.var_name = advance().symbol;
   if (match(TokenKind::Colon)) s.var_type = parse_type();
   if (match(TokenKind::Equal)) s.init_expr = parse_expr();
   s.span.end = peek().offset;
@@ -1153,9 +1177,22 @@ ExprId Parser::parse_prefix() {
     }
     case TokenKind::LParen: {
       advance();
-      ExprId inner = parse_expr();
+      ExprId first = parse_expr();
+      if (match(TokenKind::Comma)) {
+        Expr tup;
+        tup.kind = ExprKind::TupleLit;
+        tup.span = sp;
+        if (first != kInvalidExpr) tup.elements.push_back(first);
+        do {
+          ExprId next = parse_expr();
+          if (next != kInvalidExpr) tup.elements.push_back(next);
+        } while (match(TokenKind::Comma));
+        expect(TokenKind::RParen, "')'");
+        tup.span.end = peek().offset;
+        return mod_.add_expr(std::move(tup));
+      }
       expect(TokenKind::RParen, "')'");
-      return inner;
+      return first;
     }
     case TokenKind::LBracket: {
       advance();
@@ -1203,17 +1240,27 @@ ExprId Parser::parse_postfix(ExprId lhs) {
       call.span.end = peek().offset;
       lhs = mod_.add_expr(std::move(call));
     } else if (match(TokenKind::Dot)) {
-      if (!check(TokenKind::Identifier)) {
+      if (check(TokenKind::IntLiteral)) {
+        Token idx_tok = advance();
+        std::string_view raw = sm_.slice(idx_tok.span(file_id_));
+        Expr m;
+        m.kind = ExprKind::Member;
+        m.span = SourceSpan{file_id_, mod_.exprs[lhs].span.begin, idx_tok.offset + idx_tok.length};
+        m.lhs = lhs;
+        m.ident = interner_.intern(raw);
+        lhs = mod_.add_expr(std::move(m));
+      } else if (!check(TokenKind::Identifier)) {
         diags_.error("P0017", peek().span(file_id_), "expected member name after '.'");
         return lhs;
+      } else {
+        Token mem = advance();
+        Expr m;
+        m.kind = ExprKind::Member;
+        m.span = SourceSpan{file_id_, mod_.exprs[lhs].span.begin, mem.offset + mem.length};
+        m.lhs = lhs;
+        m.ident = mem.symbol;
+        lhs = mod_.add_expr(std::move(m));
       }
-      Token mem = advance();
-      Expr m;
-      m.kind = ExprKind::Member;
-      m.span = SourceSpan{file_id_, mod_.exprs[lhs].span.begin, mem.offset + mem.length};
-      m.lhs = lhs;
-      m.ident = mem.symbol;
-      lhs = mod_.add_expr(std::move(m));
     } else if (check(TokenKind::Question) && peek(1).kind == TokenKind::Dot) {
       advance();
       advance();

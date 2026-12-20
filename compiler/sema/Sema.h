@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "Ast.h"
@@ -68,12 +69,15 @@ struct GenericSpecialization {
   std::unordered_map<ExprId, uint32_t> member_field_idx;
   std::unordered_map<ExprId, uint32_t> enum_variant_tag;
   std::unordered_map<StmtId, std::vector<uint32_t>> switch_case_tags;
+  std::unordered_map<StmtId, std::vector<TypeId>> stmt_tuple_types;
 };
 
 struct SemaResult {
   std::vector<TypeId> expr_types;
   std::vector<TypeId> stmt_var_types;
   std::unordered_map<SymbolId, TypeId> named_types;
+  std::unordered_map<SymbolId, DeclId> protocols;
+  std::unordered_map<TypeId, std::unordered_set<DeclId>> conformances;
   std::unordered_map<SymbolId, DeclId> generic_structs;
   std::unordered_map<SymbolId, DeclId> generic_funcs;
   std::unordered_map<SymbolId, DeclId> functions;
@@ -85,6 +89,7 @@ struct SemaResult {
   std::unordered_map<ExprId, uint32_t> member_field_idx;
   std::unordered_map<ExprId, uint32_t> enum_variant_tag;
   std::unordered_map<StmtId, std::vector<uint32_t>> switch_case_tags;
+  std::unordered_map<StmtId, std::vector<TypeId>> stmt_tuple_types;
   std::vector<TypeId> instantiated_structs;
   std::vector<GenericSpecialization> specializations;
 };
@@ -110,6 +115,9 @@ class Sema {
   bool compute_struct_layout(TypeId tid, std::vector<uint8_t> &visit_state,
                              SourceSpan span);
   void resolve_func_signatures();
+  void validate_protocols();
+  void check_generic_constraints(const Decl &gd, const std::vector<TypeId> &args,
+                                 SourceSpan span);
   void resolve_single_func_sig(DeclId did, TypeId owner_type,
                                uint32_t inherited_flags = 0);
   void check_func_body(DeclId did);
@@ -172,6 +180,7 @@ class Sema {
   SymbolId sym_print_float_ = kInvalidSymbolId;
   SymbolId sym_print_str_ = kInvalidSymbolId;
   SymbolId sym_cstr_ = kInvalidSymbolId;
+  SymbolId sym_self_type_ = kInvalidSymbolId;
 };
 
 }  // namespace awl

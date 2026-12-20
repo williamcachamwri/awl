@@ -202,6 +202,14 @@ void emit_type_ref_src(const awl::ModuleAst &m, const awl::StringInterner &in,
       emit_type_ref_src(m, in, t.inner, os);
       os << "]";
       break;
+    case awl::TypeRefKind::Tuple:
+      os << "(";
+      for (size_t i = 0; i < t.args.size(); ++i) {
+        if (i) os << ", ";
+        emit_type_ref_src(m, in, t.args[i], os);
+      }
+      os << ")";
+      break;
     case awl::TypeRefKind::Function:
       os << "(";
       for (size_t i = 0; i < t.args.size(); ++i) {
@@ -305,7 +313,15 @@ std::string emit_interface_source(const awl::ModuleAst &m,
       if (awl::has_flag(d.flags, awl::DeclFlags::Noncopyable)) os << "noncopyable ";
       if (awl::has_flag(d.flags, awl::DeclFlags::Final)) os << "final ";
       os << (d.kind == awl::DeclKind::Struct ? "struct " : "class ")
-         << in.str(d.name) << " {\n";
+         << in.str(d.name);
+      if (!d.supertypes.empty()) {
+        os << ": ";
+        for (size_t i = 0; i < d.supertypes.size(); ++i) {
+          if (i) os << ", ";
+          emit_type_ref_src(m, in, d.supertypes[i], os);
+        }
+      }
+      os << " {\n";
       for (awl::DeclId mid : d.members) {
         const awl::Decl &mem = m.decls[mid];
         if (mem.kind == awl::DeclKind::Field) {
@@ -336,6 +352,25 @@ std::string emit_interface_source(const awl::ModuleAst &m,
         }
         os << "\n";
       }
+      for (awl::DeclId mid : d.members) {
+        if (m.decls[mid].kind == awl::DeclKind::Func) {
+          os << "  ";
+          emit_func_header_stub(m, sm, in, m.decls[mid], os);
+        }
+      }
+      os << "}\n";
+    } else if (d.kind == awl::DeclKind::Protocol) {
+      os << sm.slice(d.span) << "\n";
+    } else if (d.kind == awl::DeclKind::Extension) {
+      os << "extension " << in.str(d.name);
+      if (!d.supertypes.empty()) {
+        os << ": ";
+        for (size_t i = 0; i < d.supertypes.size(); ++i) {
+          if (i) os << ", ";
+          emit_type_ref_src(m, in, d.supertypes[i], os);
+        }
+      }
+      os << " {\n";
       for (awl::DeclId mid : d.members) {
         if (m.decls[mid].kind == awl::DeclKind::Func) {
           os << "  ";

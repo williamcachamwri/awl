@@ -35,6 +35,7 @@ enum class TypeKind : uint8_t {
   Enum,
   Optional,
   Array,
+  Tuple,
   Function,
 };
 
@@ -101,6 +102,7 @@ class TypeRegistry {
   TypeId lookup_builtin(SymbolId name) const;
   TypeId intern_optional(TypeId inner);
   TypeId intern_array(TypeId elem);
+  TypeId intern_tuple(const std::vector<TypeId> &elems);
   TypeId register_nominal(TypeInfo info);
   TypeInfo &mut_info(TypeId id) { return types_[id]; }
   const TypeInfo &info(TypeId id) const { return types_[id]; }
@@ -127,6 +129,7 @@ class TypeRegistry {
   std::unordered_map<SymbolId, TypeId> builtins_;
   std::unordered_map<TypeId, TypeId> optional_cache_;
   std::unordered_map<TypeId, TypeId> array_cache_;
+  std::unordered_map<std::string, TypeId> tuple_cache_;
 
   TypeId error_ty_ = 0;
   TypeId void_ty_ = 0;

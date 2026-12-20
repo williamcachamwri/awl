@@ -219,3 +219,21 @@ echo "PASS optionals, ?., ??, ternary, guard, repeat-while, default params (-O0 
 "$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/arrays_strings_e2e.awl" -o "$TMP/arr_O2"
 "$TMP/arr_O2"
 echo "PASS ARC [T] arrays, indexing, for-in array, String +/==, and string interpolation (-O0 and -O2)"
+
+# 19. Tuples, extensions (nominal + primitive), protocols, generic constraints <T: Proto> (-O0 and -O2)
+"$AWLC" -O0 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/tuples_ext_proto_e2e.awl" -o "$TMP/tep_O0"
+"$TMP/tep_O0"
+"$AWLC" -O2 --runtime-lib "$RT" "$REPO_ROOT/tests/abi/tuples_ext_proto_e2e.awl" -o "$TMP/tep_O2"
+"$TMP/tep_O2"
+cat > "$TMP/bad_proto.awl" << 'EOF'
+protocol HasId { func id() -> Int64 }
+struct Bad { var x: Int64 }
+func get_id<T: HasId>(x: T) -> Int64 { return x.id() }
+func main() -> Int32 { let _ = get_id(x: Bad(x: 1)); return 0 }
+EOF
+if "$AWLC" --typecheck "$TMP/bad_proto.awl" >"$TMP/bad_proto.log" 2>&1; then
+  echo "ERROR: awlc accepted unconstrained type for <T: HasId>" >&2
+  exit 1
+fi
+grep -q "S0034" "$TMP/bad_proto.log"
+echo "PASS tuples, extensions, protocols, generic constraints, and S0034 rejection (-O0 and -O2)"

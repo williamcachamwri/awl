@@ -212,6 +212,12 @@ class LlvmEmitter {
         if (it != struct_tys_.end()) return it->second;
         return llvm::StructType::get(ctx_);
       }
+      case TypeKind::Tuple: {
+        std::vector<llvm::Type *> elems;
+        elems.reserve(ti.fields.size());
+        for (const auto &f : ti.fields) elems.push_back(lower_type(f.type));
+        return llvm::StructType::get(ctx_, elems);
+      }
       default:
         return llvm::Type::getInt64Ty(ctx_);
     }

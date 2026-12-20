@@ -26,6 +26,7 @@ Sema::Sema(const ModuleAst &mod, StringInterner &interner, TypeRegistry &types,
   sym_print_float_ = interner_.intern("printFloat");
   sym_print_str_ = interner_.intern("printStr");
   sym_cstr_ = interner_.intern("cstr");
+  sym_self_type_ = interner_.intern("Self");
 }
 
 SemaResult Sema::analyze() {
@@ -35,6 +36,7 @@ SemaResult Sema::analyze() {
   collect_top_level_decls();
   resolve_nominal_layouts();
   resolve_func_signatures();
+  validate_protocols();
 
   for (DeclId did : mod_.top_level) {
     const Decl &d = mod_.decls[did];
@@ -42,7 +44,8 @@ SemaResult Sema::analyze() {
         d.generic_params.empty()) {
       check_func_body(did);
     } else if ((d.kind == DeclKind::Struct && d.generic_params.empty()) ||
-               d.kind == DeclKind::Class || d.kind == DeclKind::Enum) {
+               d.kind == DeclKind::Class || d.kind == DeclKind::Enum ||
+               d.kind == DeclKind::Extension) {
       for (DeclId mem_id : d.members) {
         const Decl &mem = mod_.decls[mem_id];
         if (mem.kind == DeclKind::Func && mem.body != kInvalidStmt) {
@@ -87,6 +90,14 @@ void Sema::collect_top_level_decls() {
       }
       TypeId tid = types_.register_nominal(std::move(ti));
       res_.named_types[d.name] = tid;
+    } else if (d.kind == DeclKind::Protocol) {
+      if (res_.protocols.count(d.name)) {
+        diags_.error("S0001", d.span,
+                     "duplicate protocol declaration '" +
+                         std::string(interner_.str(d.name)) + "'");
+        continue;
+      }
+      res_.protocols[d.name] = did;
     } else if (d.kind == DeclKind::Func && !d.generic_params.empty()) {
       if (res_.generic_funcs.count(d.name) || res_.functions.count(d.name)) {
         diags_.error("S0002", d.span,
@@ -298,6 +309,8 @@ void Sema::resolve_single_func_sig(DeclId did, TypeId owner_type,
     sig.link_name = "awl_fn_" + std::string(interner_.str(d.name));
   }
 
+  TypeId prev_self = current_self_ty_;
+  current_self_ty_ = owner_type;
   for (const auto &p : d.params) {
     sig.param_labels.push_back(p.external_label);
     sig.param_names.push_back(p.name);
@@ -320,6 +333,7 @@ void Sema::resolve_single_func_sig(DeclId did, TypeId owner_type,
   } else if (d.can_throw) {
     sig.error_type = types_.i64_ty();
   }
+  current_self_ty_ = prev_self;
   res_.func_sigs[did] = std::move(sig);
 }
 
@@ -340,6 +354,134 @@ void Sema::resolve_func_signatures() {
         if (mod_.decls[mem_id].kind == DeclKind::Func) {
           resolve_single_func_sig(mem_id, tid, inherited);
         }
+      }
+    } else if (d.kind == DeclKind::Extension) {
+      TypeId tid = types_.lookup_builtin(d.name);
+      if (tid == kInvalidTypeId) {
+        auto nit = res_.named_types.find(d.name);
+        if (nit != res_.named_types.end()) tid = nit->second;
+      }
+      if (tid == kInvalidTypeId) {
+        diags_.error("S0005", d.span,
+                     "cannot extend unknown type '" +
+                         std::string(interner_.str(d.name)) + "'");
+        continue;
+      }
+      uint32_t inherited = has_flag(d.flags, DeclFlags::MainActor)
+                               ? static_cast<uint32_t>(DeclFlags::MainActor)
+                               : 0u;
+      for (DeclId mem_id : d.members) {
+        if (mod_.decls[mem_id].kind == DeclKind::Func) {
+          resolve_single_func_sig(mem_id, tid, inherited);
+        }
+      }
+    }
+  }
+}
+
+void Sema::validate_protocols() {
+  auto check_conformance = [&](TypeId tid, DeclId proto_did, SourceSpan span) {
+    const Decl &proto = mod_.decls[proto_did];
+    TypeId prev_self = current_self_ty_;
+    current_self_ty_ = tid;
+    bool all_ok = true;
+    auto mit = res_.methods.find(tid);
+    for (DeclId req_id : proto.members) {
+      const Decl &req = mod_.decls[req_id];
+      if (req.kind != DeclKind::Func) continue;
+      auto fn_it = (mit != res_.methods.end()) ? mit->second.find(req.name)
+                                               : std::unordered_map<SymbolId, DeclId>::iterator{};
+      if (mit == res_.methods.end() || fn_it == mit->second.end()) {
+        diags_.error("S0034", span,
+                     "type '" + types_.format_type(tid) + "' does not conform to protocol '" +
+                         std::string(interner_.str(proto.name)) + "': missing method '" +
+                         std::string(interner_.str(req.name)) + "'");
+        all_ok = false;
+        continue;
+      }
+      const FuncSig &impl_sig = res_.func_sigs.at(fn_it->second);
+      bool sig_ok = (impl_sig.param_types.size() == req.params.size()) &&
+                    (impl_sig.can_throw == req.can_throw);
+      if (sig_ok) {
+        for (size_t i = 0; i < req.params.size(); ++i) {
+          TypeId req_pt = resolve_type_ref(req.params[i].type);
+          if (req_pt != impl_sig.param_types[i]) {
+            sig_ok = false;
+            break;
+          }
+        }
+      }
+      if (sig_ok) {
+        TypeId req_ret = (req.return_type == kInvalidTypeRef)
+                             ? types_.void_ty()
+                             : resolve_type_ref(req.return_type);
+        if (req_ret != impl_sig.return_type) sig_ok = false;
+      }
+      if (!sig_ok) {
+        diags_.error("S0034", span,
+                     "type '" + types_.format_type(tid) + "' method '" +
+                         std::string(interner_.str(req.name)) +
+                         "' does not match requirement of protocol '" +
+                         std::string(interner_.str(proto.name)) + "'");
+        all_ok = false;
+      }
+    }
+    current_self_ty_ = prev_self;
+    if (all_ok) {
+      res_.conformances[tid].insert(proto_did);
+    }
+  };
+
+  for (DeclId did : mod_.top_level) {
+    const Decl &d = mod_.decls[did];
+    if (d.supertypes.empty()) continue;
+    TypeId tid = kInvalidTypeId;
+    if ((d.kind == DeclKind::Struct && d.generic_params.empty()) ||
+        d.kind == DeclKind::Class || d.kind == DeclKind::Enum) {
+      auto nit = res_.named_types.find(d.name);
+      if (nit != res_.named_types.end()) tid = nit->second;
+    } else if (d.kind == DeclKind::Extension) {
+      tid = types_.lookup_builtin(d.name);
+      if (tid == kInvalidTypeId) {
+        auto nit = res_.named_types.find(d.name);
+        if (nit != res_.named_types.end()) tid = nit->second;
+      }
+    }
+    if (tid == kInvalidTypeId) continue;
+    for (TypeRefId sref : d.supertypes) {
+      const TypeRef &str = mod_.types[sref];
+      if (str.kind != TypeRefKind::Named) continue;
+      auto pit = res_.protocols.find(str.name);
+      if (pit != res_.protocols.end()) {
+        check_conformance(tid, pit->second, str.span);
+      }
+    }
+  }
+}
+
+void Sema::check_generic_constraints(const Decl &gd,
+                                     const std::vector<TypeId> &args,
+                                     SourceSpan span) {
+  for (size_t i = 0; i < gd.generic_params.size() && i < args.size(); ++i) {
+    const GenericParam &gp = gd.generic_params[i];
+    for (TypeRefId cref : gp.constraints) {
+      const TypeRef &ctr = mod_.types[cref];
+      if (ctr.kind != TypeRefKind::Named) continue;
+      auto pit = res_.protocols.find(ctr.name);
+      if (pit == res_.protocols.end()) {
+        diags_.error("S0034", ctr.span,
+                     "unknown protocol constraint '" +
+                         std::string(interner_.str(ctr.name)) + "'");
+        continue;
+      }
+      auto cit = res_.conformances.find(args[i]);
+      if (cit == res_.conformances.end() || !cit->second.count(pit->second)) {
+        diags_.error("S0034", span,
+                     "type '" + types_.format_type(args[i]) +
+                         "' does not conform to required protocol '" +
+                         std::string(interner_.str(ctr.name)) +
+                         "' for generic parameter '" +
+                         std::string(interner_.str(gp.name)) + "'");
       }
     }
   }
@@ -363,7 +505,20 @@ TypeId Sema::resolve_type_ref(TypeRefId ref, uint32_t depth) {
     return elem == types_.error_ty() ? types_.error_ty()
                                      : types_.intern_array(elem);
   }
+  if (tr.kind == TypeRefKind::Tuple) {
+    std::vector<TypeId> elems;
+    elems.reserve(tr.args.size());
+    for (TypeRefId ar : tr.args) {
+      TypeId et = resolve_type_ref(ar, depth + 1);
+      if (et == types_.error_ty()) return types_.error_ty();
+      elems.push_back(et);
+    }
+    return types_.intern_tuple(elems);
+  }
   if (tr.kind == TypeRefKind::Named) {
+    if (tr.name == sym_self_type_ && current_self_ty_ != kInvalidTypeId) {
+      return current_self_ty_;
+    }
     auto gpit = type_param_env_.find(tr.name);
     if (gpit != type_param_env_.end()) return gpit->second;
 
@@ -417,6 +572,7 @@ TypeId Sema::instantiate_generic_struct(DeclId decl_id,
   }
 
   const Decl &gd = mod_.decls[decl_id];
+  check_generic_constraints(gd, args, span);
   std::string full_name = std::string(interner_.str(gd.name)) + "<";
   for (size_t i = 0; i < args.size(); ++i) {
     if (i) full_name += ",";
@@ -524,6 +680,7 @@ int32_t Sema::instantiate_generic_func(DeclId decl_id,
   }
 
   const Decl &fn = mod_.decls[decl_id];
+  check_generic_constraints(fn, args, span);
   uint32_t spec_idx = static_cast<uint32_t>(res_.specializations.size());
   res_.specializations.emplace_back();
   generic_func_cache_[key] = spec_idx;
@@ -554,6 +711,7 @@ int32_t Sema::instantiate_generic_func(DeclId decl_id,
   auto saved_members = std::move(res_.member_field_idx);
   auto saved_enum_tags = std::move(res_.enum_variant_tag);
   auto saved_sw_tags = std::move(res_.switch_case_tags);
+  auto saved_tup_types = std::move(res_.stmt_tuple_types);
 
   scopes_.clear();
   type_param_env_.clear();
@@ -567,6 +725,7 @@ int32_t Sema::instantiate_generic_func(DeclId decl_id,
   res_.member_field_idx.clear();
   res_.enum_variant_tag.clear();
   res_.switch_case_tags.clear();
+  res_.stmt_tuple_types.clear();
 
   FuncSig sig;
   sig.decl_id = decl_id;
@@ -635,6 +794,7 @@ int32_t Sema::instantiate_generic_func(DeclId decl_id,
   sp.member_field_idx = std::move(res_.member_field_idx);
   sp.enum_variant_tag = std::move(res_.enum_variant_tag);
   sp.switch_case_tags = std::move(res_.switch_case_tags);
+  sp.stmt_tuple_types = std::move(res_.stmt_tuple_types);
 
   // Restore outer state.
   res_.expr_types = std::move(saved_expr_types);
@@ -643,6 +803,7 @@ int32_t Sema::instantiate_generic_func(DeclId decl_id,
   res_.member_field_idx = std::move(saved_members);
   res_.enum_variant_tag = std::move(saved_enum_tags);
   res_.switch_case_tags = std::move(saved_sw_tags);
+  res_.stmt_tuple_types = std::move(saved_tup_types);
 
   scopes_ = std::move(saved_scopes);
   type_param_env_ = std::move(saved_env);
@@ -789,7 +950,9 @@ bool Sema::check_lvalue_mutable(ExprId eid, SourceSpan span) {
   }
   if (e.kind == ExprKind::Member) {
     TypeId base_ty = res_.expr_types[e.lhs];
-    if (base_ty != types_.error_ty() && types_.info(base_ty).kind == TypeKind::Struct) {
+    if (base_ty != types_.error_ty() &&
+        (types_.info(base_ty).kind == TypeKind::Struct ||
+         types_.info(base_ty).kind == TypeKind::Tuple)) {
       if (!check_lvalue_mutable(e.lhs, span)) return false;
     }
     auto fit = res_.member_field_idx.find(eid);
@@ -856,6 +1019,39 @@ void Sema::check_stmt(StmtId sid, bool &guarantees_return) {
       break;
     }
     case StmtKind::VarDecl: {
+      if (!s.var_names.empty()) {
+        TypeId declared = (s.var_type != kInvalidTypeRef)
+                              ? resolve_type_ref(s.var_type)
+                              : kInvalidTypeId;
+        TypeId tup_ty = types_.error_ty();
+        if (s.init_expr == kInvalidExpr) {
+          diags_.error("S0011", s.span, "tuple destructuring requires an initializer");
+          break;
+        }
+        tup_ty = (declared != kInvalidTypeId) ? check_expr(s.init_expr, declared)
+                                              : synth_expr(s.init_expr);
+        res_.stmt_var_types[sid] = tup_ty;
+        if (tup_ty == types_.error_ty()) break;
+        const TypeInfo &tti = types_.info(tup_ty);
+        if (tti.kind != TypeKind::Tuple || tti.fields.size() != s.var_names.size()) {
+          diags_.error("S0018", s.span,
+                       "tuple destructuring expects " + std::to_string(s.var_names.size()) +
+                           "-element tuple, found '" + types_.format_type(tup_ty) + "'");
+          break;
+        }
+        std::vector<TypeId> elem_tys;
+        elem_tys.reserve(s.var_names.size());
+        for (size_t i = 0; i < s.var_names.size(); ++i) {
+          TypeId et = tti.fields[i].type;
+          elem_tys.push_back(et);
+          if (s.var_names[i] != sym_underscore_) {
+            define_local(Binding{s.var_names[i], et, s.is_mutable,
+                                 OwnershipMod::Default, s.span});
+          }
+        }
+        res_.stmt_tuple_types[sid] = std::move(elem_tys);
+        break;
+      }
       TypeId declared = (s.var_type != kInvalidTypeRef)
                             ? resolve_type_ref(s.var_type)
                             : kInvalidTypeId;
@@ -1406,6 +1602,16 @@ TypeId Sema::check_expr(ExprId eid, TypeId expected) {
     }
     res_.expr_types[eid] = expected;
     return expected;
+  }
+  if (e.kind == ExprKind::TupleLit && types_.info(expected).kind == TypeKind::Tuple) {
+    const TypeInfo &eti = types_.info(expected);
+    if (e.elements.size() == eti.fields.size()) {
+      for (size_t i = 0; i < e.elements.size(); ++i) {
+        check_expr(e.elements[i], eti.fields[i].type);
+      }
+      res_.expr_types[eid] = expected;
+      return expected;
+    }
   }
 
   // Propagate expected numeric type into homogeneous binary expressions locally.
@@ -2213,7 +2419,8 @@ TypeId Sema::synth_expr(ExprId eid) {
           break;
         }
       }
-      if (ti.kind != TypeKind::Struct && ti.kind != TypeKind::Class) {
+      if (ti.kind != TypeKind::Struct && ti.kind != TypeKind::Class &&
+          ti.kind != TypeKind::Tuple) {
         diags_.error("S0019", e.span,
                      "type '" + types_.format_type(base_ty) +
                          "' has no member '" + std::string(interner_.str(e.ident)) + "'");
@@ -2281,7 +2488,8 @@ TypeId Sema::synth_expr(ExprId eid) {
       }
       TypeId base_ty = types_.info(opt_ty).inner;
       const TypeInfo &ti = types_.info(base_ty);
-      if (ti.kind != TypeKind::Struct && ti.kind != TypeKind::Class) {
+      if (ti.kind != TypeKind::Struct && ti.kind != TypeKind::Class &&
+          ti.kind != TypeKind::Tuple) {
         diags_.error("S0019", e.span,
                      "type '" + types_.format_type(base_ty) +
                          "' has no member '" + std::string(interner_.str(e.ident)) + "'");
@@ -2340,6 +2548,18 @@ TypeId Sema::synth_expr(ExprId eid) {
         result = (elem_ty == types_.error_ty()) ? types_.error_ty()
                                                 : types_.intern_array(elem_ty);
       }
+      break;
+    }
+    case ExprKind::TupleLit: {
+      std::vector<TypeId> elem_tys;
+      elem_tys.reserve(e.elements.size());
+      bool ok = true;
+      for (ExprId el : e.elements) {
+        TypeId et = synth_expr(el);
+        if (et == types_.error_ty()) ok = false;
+        elem_tys.push_back(et);
+      }
+      result = ok ? types_.intern_tuple(elem_tys) : types_.error_ty();
       break;
     }
   }

@@ -218,6 +218,14 @@ class IrLowerer {
             }
           }
         }
+      } else if (d.kind == DeclKind::Extension) {
+        for (DeclId mem_id : d.members) {
+          if (mod_.decls[mem_id].kind == DeclKind::Func &&
+              sema_.func_sigs.count(mem_id)) {
+            out.functions.push_back(lower_func(mem_id, mod_.decls[mem_id],
+                                               sema_.func_sigs.at(mem_id)));
+          }
+        }
       } else if (d.kind == DeclKind::Func && d.generic_params.empty()) {
         out.functions.push_back(lower_func(did, d, sema_.func_sigs.at(did)));
       }
@@ -512,6 +520,7 @@ class IrLowerer {
     cur_member_field_idx_ = &sema_.member_field_idx;
     cur_enum_variant_tag_ = &sema_.enum_variant_tag;
     cur_switch_case_tags_ = &sema_.switch_case_tags;
+    cur_stmt_tuple_types_ = &sema_.stmt_tuple_types;
   }
 
   void bind_spec_sema(const GenericSpecialization &sp) {
@@ -521,6 +530,7 @@ class IrLowerer {
     cur_member_field_idx_ = &sp.member_field_idx;
     cur_enum_variant_tag_ = &sp.enum_variant_tag;
     cur_switch_case_tags_ = &sp.switch_case_tags;
+    cur_stmt_tuple_types_ = &sp.stmt_tuple_types;
   }
 
   IrFunction lower_func(DeclId /*did*/, const Decl &d, const FuncSig &sig) {
@@ -957,6 +967,49 @@ class IrLowerer {
         pop_scope(s.span);
         break;
       case StmtKind::VarDecl: {
+        if (!s.var_names.empty()) {
+          ValueId tv = lower_expr(s.init_expr);
+          auto tit = cur_stmt_tuple_types_->find(sid);
+          if (tv != kInvalidValue && tit != cur_stmt_tuple_types_->end()) {
+            for (size_t i = 0; i < s.var_names.size() && i < tit->second.size(); ++i) {
+              if (interner_.str(s.var_names[i]) == "_") continue;
+              TypeId et = tit->second[i];
+              ValueId ev = fn_->new_value(et);
+              IrInst ex;
+              ex.op = IrOp::StructExtract;
+              ex.result = ev;
+              ex.type = et;
+              ex.aux_index = static_cast<uint32_t>(i);
+              ex.operands = {tv};
+              ex.span = s.span;
+              emit(std::move(ex));
+
+              bool owned = is_arc(et);
+              if (owned) emit_retain(ev, et, s.span);
+
+              ValueId slot = fn_->new_value(et);
+              IrInst alloc;
+              alloc.op = IrOp::Alloca;
+              alloc.result = slot;
+              alloc.type = et;
+              alloc.span = s.span;
+              emit(std::move(alloc));
+
+              IrInst st;
+              st.op = IrOp::Store;
+              st.type = et;
+              st.operands = {slot, ev};
+              st.span = s.span;
+              emit(std::move(st));
+
+              LocalSlot ls{slot, et, false, owned, false};
+              scopes_.back().locals[s.var_names[i]] = ls;
+              if (owned) scopes_.back().owned_arc_slots.push_back(ls);
+            }
+          }
+          flush_stmt_temps(s.span);
+          break;
+        }
         TypeId ty = (*cur_stmt_var_types_)[sid];
         ValueId slot = fn_->new_value(ty);
         IrInst alloc;
@@ -3334,6 +3387,26 @@ class IrLowerer {
         stmt_temps_.push_back({arr, ty});
         return arr;
       }
+      case ExprKind::TupleLit: {
+        std::vector<ValueId> vals;
+        vals.reserve(e.elements.size());
+        const TypeInfo &tti = types_.info(ty);
+        for (size_t i = 0; i < e.elements.size(); ++i) {
+          TypeId ety = (*cur_expr_types_)[e.elements[i]];
+          TypeId target_et = (i < tti.fields.size()) ? tti.fields[i].type : ety;
+          vals.push_back(coerce_niche(lower_expr(e.elements[i]), ety, target_et,
+                                      mod_.exprs[e.elements[i]].span));
+        }
+        ValueId r = fn_->new_value(ty);
+        IrInst si;
+        si.op = IrOp::StructInit;
+        si.result = r;
+        si.type = ty;
+        si.operands = std::move(vals);
+        si.span = e.span;
+        emit(std::move(si));
+        return r;
+      }
       case ExprKind::Index: {
         ValueId arr = lower_expr(e.lhs);
         ValueId idx = lower_expr(e.rhs);
@@ -3371,6 +3444,7 @@ class IrLowerer {
   const std::unordered_map<ExprId, uint32_t> *cur_member_field_idx_ = nullptr;
   const std::unordered_map<ExprId, uint32_t> *cur_enum_variant_tag_ = nullptr;
   const std::unordered_map<StmtId, std::vector<uint32_t>> *cur_switch_case_tags_ = nullptr;
+  const std::unordered_map<StmtId, std::vector<TypeId>> *cur_stmt_tuple_types_ = nullptr;
   IrFunction *fn_ = nullptr;
   BlockId cur_bb_ = 0;
   LocalSlot self_slot_;

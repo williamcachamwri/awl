@@ -1,0 +1,89 @@
+protocol Measurable {
+  func score() -> Int64
+}
+
+protocol Combinable {
+  func combine(other: Self) -> Self
+}
+
+struct Metric: Measurable {
+  var value: Int64
+  func score() -> Int64 {
+    return self.value * 2
+  }
+}
+
+extension Metric: Combinable {
+  func combine(other: Metric) -> Metric {
+    return Metric(value: self.value + other.value)
+  }
+}
+
+extension Int64: Measurable {
+  func squared() -> Int64 {
+    return self * self
+  }
+  func score() -> Int64 {
+    return self
+  }
+}
+
+func sum_scores<T: Measurable>(a: T, b: T) -> Int64 {
+  return a.score() + b.score()
+}
+
+func merge_and_score<T: Measurable & Combinable>(a: T, b: T) -> Int64 {
+  let c = a.combine(other: b)
+  return c.score()
+}
+
+struct ScoredPair<T: Measurable> {
+  let first: T
+  let second: T
+}
+
+func divmod(a: Int64, b: Int64) -> (Int64, Int64) {
+  return (a / b, a % b)
+}
+
+func make_record(id: Int64, name: String) -> (Int64, String, Bool) {
+  return (id, name, id > 0)
+}
+
+func test_tuples() -> Bool {
+  let (q, r) = divmod(a: 23, b: 5)
+  if q != 4 || r != 3 { return false }
+
+  let (only_q, _) = divmod(a: 100, b: 9)
+  if only_q != 11 { return false }
+
+  let rec = make_record(id: 7, name: "awl")
+  if rec.0 != 7 || rec.1 != "awl" || !rec.2 { return false }
+
+  var pair: (Int64, Int64) = (10, 20)
+  pair.0 = 42
+  pair.1 += 5
+  if pair.0 != 42 || pair.1 != 25 { return false }
+  return true
+}
+
+func test_extensions_and_protocols() -> Bool {
+  let n: Int64 = 6
+  if n.squared() != 36 { return false }
+
+  let m1 = Metric(value: 10)
+  let m2 = Metric(value: 15)
+  if sum_scores(a: m1, b: m2) != 50 { return false }
+  if sum_scores(a: 12, b: 30) != 42 { return false }
+  if merge_and_score(a: m1, b: m2) != 50 { return false }
+
+  let sp: ScoredPair<Metric> = ScoredPair(first: m1, second: m2)
+  if sp.first.score() + sp.second.score() != 50 { return false }
+  return true
+}
+
+func main() -> Int32 {
+  if !test_tuples() { return 1 }
+  if !test_extensions_and_protocols() { return 2 }
+  return 0
+}
